@@ -20,6 +20,9 @@ pub(super) struct FileMeta {
 pub(super) struct SyncIndex {
     files: BTreeMap<String, FileMeta>,
     pending: HashSet<String>,
+    // A v1 peer has no configurable inbox. Its old indexes have no ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receive_root: Option<[u8; 32]>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -73,6 +76,18 @@ impl SyncIndex {
         Ok(())
     }
 
+    /// A new inbox invalidates delivery receipts, not local block hashes.
+    /// Persist even a partially reconciled batch with the remaining paths pending.
+    pub fn bind_root(&mut self, root: Option<[u8; 32]>) -> bool {
+        if self.receive_root == root {
+            return false;
+        }
+        self.receive_root = root;
+        self.pending.extend(self.files.keys().cloned());
+        self.dirty = true;
+        true
+    }
+
     pub fn lookup(&self, rel: &str, len: u64, mtime_ms: i64) -> Option<(&FileMeta, bool)> {
         let meta = self.files.get(rel)?;
         (meta.len == len
@@ -119,6 +134,38 @@ impl SyncIndex {
 #[cfg(all(test, win_mac_desktop))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_change_preserves_hashes_but_not_confirmations_across_restarts() -> Result<()> {
+        let dir = super::super::tests::TestDir::new()?;
+        let path = dir.0.join("index.json");
+        let meta = FileMeta {
+            len: 1,
+            mtime_ms: 2,
+            block_hashes: vec![[3; 32]],
+        };
+        let mut index = SyncIndex::default();
+        for rel in ["a", "b"] {
+            index.record(rel.into(), meta.clone(), true);
+        }
+        index.save(&path)?;
+        let mut index = SyncIndex::load(&path)?;
+        assert!(!index.bind_root(None)); // legacy peer, legacy index
+        assert!(index.bind_root(Some([1; 32])));
+        assert_eq!(index.lookup("a", 1, 2), Some((&meta, false)));
+        index.record("a".into(), meta.clone(), true);
+        index.save(&path)?;
+        let mut index = SyncIndex::load(&path)?;
+        assert!(!index.bind_root(Some([1; 32])));
+        assert_eq!(index.lookup("a", 1, 2), Some((&meta, true)));
+        assert_eq!(index.lookup("b", 1, 2), Some((&meta, false)));
+        assert!(index.bind_root(Some([2; 32])));
+        assert_eq!(index.lookup("a", 1, 2), Some((&meta, false)));
+        index.record("a".into(), meta.clone(), true);
+        assert!(index.bind_root(None));
+        assert_eq!(index.lookup("a", 1, 2), Some((&meta, false)));
+        Ok(())
+    }
 
     #[test]
     fn sync_index_skips_unchanged_mtime_and_size() -> Result<()> {

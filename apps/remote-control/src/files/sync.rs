@@ -35,6 +35,10 @@ const MAX_FRAME: usize = 1 << 20;
 const IO_WAIT: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(300);
 const DEBOUNCE: Duration = Duration::from_millis(400);
+// v1 ignores END payloads and returns an empty DONE. Only this explicit
+// capability probe may return a root digest. It consumes no idle stream slot.
+const ROOT_PROBE: &[u8] = b"rcy/file-sync/root/1";
+const ROOT_CHECK: Duration = Duration::from_secs(60);
 
 
 #[derive(Clone, clap::Args)]
@@ -73,6 +77,8 @@ enum Request {
         path: String,
         len: u64,
         hashes: Vec<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receive_root: Option<[u8; 32]>,
     },
 }
 
@@ -342,6 +348,45 @@ fn receive_file(
     temp.publish(dest, len)
 }
 
+// Hash the effective user-specific path, including the default inbox. The
+// sender needs a stable identity, never the user's absolute directory name.
+fn root_id(path: &Path) -> [u8; 32] {
+    digest(path.as_os_str().as_encoded_bytes())
+}
+
+fn checked_inbox(home: &Path, receiver: &str, expected: Option<[u8; 32]>) -> Result<PathBuf> {
+    if let Some(id) = expected {
+        let path = config::inbox(home, receiver, false)?;
+        ensure!(
+            id == root_id(&path),
+            "{}",
+            tr(
+                "接收目录已更改，将重新核对同步清单",
+                "Receive folder changed, rechecking sync manifests"
+            )
+        );
+    }
+    config::inbox(home, receiver, true)
+}
+
+async fn reply_root(tx: &mut SendStream, key: &Path, service: bool) -> Result<()> {
+    // Do not reuse the per-stream cached settings for a root probe.
+    let cfg = crate::rcy::Config::load(key)?;
+    if !cfg.sync_receive {
+        return denied(tx).await;
+    }
+    let identity = tokio::task::spawn_blocking(move || {
+        crate::term_proc::as_file_user(service, |home| {
+            Ok(root_id(&config::inbox(home, &cfg.sync_root_dir, false)?))
+        })
+    })
+    .await?;
+    match identity {
+        Ok(id) => send(tx, DONE, &id).await,
+        Err(e) => send(tx, ERROR, e.to_string().as_bytes()).await,
+    }
+}
+
 async fn denied(tx: &mut SendStream) -> Result<()> {
     let reason = format!(
         "permanent: {}",
@@ -373,6 +418,9 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
             Ok(Err(e)) => return Err(e),
         };
         if kind == END {
+            if data == ROOT_PROBE {
+                return reply_root(&mut tx, key, service).await;
+            }
             return send(&mut tx, DONE, &[]).await;
         }
         ensure!(kind == OPEN && data.len() <= MAX_FRAME, "invalid sync manifest");
@@ -393,7 +441,11 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
         let receiver = cfg.sync_root_dir.clone();
         let (out, input, result) = tokio::task::spawn_blocking(move || {
             let result = crate::term_proc::as_file_user(service, |home| {
-                let root = config::inbox(home, &receiver, true)?;
+                let expected = match &request {
+                    Request::Put { receive_root, .. } => *receive_root,
+                    Request::List(_) => None,
+                };
+                let root = checked_inbox(home, &receiver, expected)?;
                 let _root = Dir::open(&root, true)?;
                 match request {
                     Request::List(rel) => {
@@ -403,7 +455,7 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
                         entries.truncate(512);
                         Ok(serde_json::to_vec(&entries)?)
                     }
-                    Request::Put { path, len, hashes } => {
+                    Request::Put { path, len, hashes, .. } => {
                         let (parents, _) = path.rsplit_once('/').context("folder required")?;
                         ensure!(parents.split('/').count() <= 64, "folder too deep");
                         let dest = resolve(&root, &path)?;
@@ -857,6 +909,7 @@ struct Peer {
     ep: iroh::Endpoint,
     conn: iroh::endpoint::Connection,
     idle: Mutex<Vec<Wire>>,
+    receive_root: Option<[u8; 32]>,
 }
 
 fn sync_open() -> Open {
@@ -871,6 +924,7 @@ impl Peer {
         Ok(Self {
             ep,
             conn,
+            receive_root: None,
             idle: Mutex::new(vec![Wire {
                 tx: send,
                 rx: recv,
@@ -907,12 +961,48 @@ impl Peer {
         .await?
     }
 
+    async fn probe_root(&mut self) -> Result<()> {
+        let mut wire = self.stream().await?;
+        send(&mut wire.tx, END, ROOT_PROBE).await?;
+        let reply = read(&mut wire.rx, DONE).await?;
+        let root = match reply.as_slice() {
+            [] if self.receive_root.is_none() => None, // legacy v1
+            bytes => Some(
+                bytes
+                    .try_into()
+                    .context(tr("接收目录标识无效", "Invalid receive folder identity"))?,
+            ),
+        };
+        if self.receive_root != root {
+            // Other pooled streams can still have a cached copy of the old
+            // receiver configuration. Re-open them against the selected root.
+            self.idle.get_mut().unwrap().clear();
+            self.receive_root = root;
+        }
+        Ok(())
+    }
+
+    async fn prepare(peer: &mut Option<Self>, source: client::NodeQuery, id: iroh::EndpointId) -> Result<&Self> {
+        let fresh = peer.as_ref().is_none_or(|p| p.conn.close_reason().is_some());
+        let session = if fresh {
+            peer.insert(Self::connect(source, id).await?)
+        } else {
+            peer.as_mut().unwrap()
+        };
+        // The capability is fixed for the lifetime of a v1 connection.
+        if fresh || session.receive_root.is_some() {
+            session.probe_root().await?;
+        }
+        Ok(session)
+    }
+
     async fn push(&self, job: &Job, meta: &FileMeta, pacer: &Pacer) -> Result<()> {
         let mut wire = self.stream().await?;
         let manifest = serde_json::to_vec(&Request::Put {
             path: job.rel.clone(),
             len: meta.len,
             hashes: meta.block_hashes.clone(),
+            receive_root: self.receive_root,
         })?;
         send(&mut wire.tx, OPEN, &manifest).await?;
         let needed = read(&mut wire.rx, DATA).await?;
@@ -1205,6 +1295,16 @@ struct Source<'a> {
     node: client::NodeQuery,
 }
 
+fn bind_receive_root(folders: &mut [Folder], root: Option<[u8; 32]>, changes: &mut Option<Changes>) {
+    for folder in folders {
+        // An edit in one file, or a probe with no local changes, must reconcile
+        // the entire tree when previous confirmations refer to another inbox.
+        if folder.index.bind_root(root) {
+            *changes = None;
+        }
+    }
+}
+
 async fn drive(
     mut args: Args,
     source: Source<'_>,
@@ -1268,12 +1368,41 @@ async fn drive(
         Ok((folders, watcher))
     }).await??;
     *folders = initial;
+    // The saved peer may be an alias, so also check the resolved EndpointId.
+    let _targets = config::reserve_targets(id, folders.iter().map(|folder| folder.name.as_str()))?;
     let pacer = Pacer::new(args.kib_per_sec, control.clone());
     let interval = Duration::from_secs(args.scan_interval_secs.into());
     let mut deadline = Instant::now() + interval;
     let mut changes = None;
     let mut force = !args.watch && !task.is_empty();
     loop {
+        // Check *before* collect: a warm index can otherwise suppress every
+        // job, leaving no transport on which to discover a changed root.
+        let session = match Peer::prepare(peer, source.node.clone(), id).await {
+            Ok(session) => session,
+            Err(e) => {
+                *peer = None;
+                let mut batch = Batch::default();
+                batch.error(format!("{} · {e:#}", tr("连接失败", "Connection failed")));
+                control.report(&batch, ui);
+                if !args.watch {
+                    return Err(e);
+                }
+                let transient = retryable(&e);
+                tokio::select! {
+                    _ = control.now.notified() => force = true,
+                    _ = events.ready.notified(), if !transient => {
+                        sleep(DEBOUNCE).await;
+                        events.take();
+                    }
+                    _ = sleep(backoff), if transient => backoff = (backoff * 2).min(IO_WAIT),
+                }
+                changes = None;
+                continue;
+            }
+        };
+        let root = session.receive_root;
+        bind_receive_root(folders, root, &mut changes);
         let full = changes.is_none();
         let mut scan = std::mem::take(folders);
         let scan_args = args.clone();
@@ -1299,26 +1428,10 @@ async fn drive(
         }
         let mut retry = std::mem::take(&mut batch.retry);
         if !batch.jobs.is_empty() {
-            if peer.as_ref().is_some_and(|p| p.conn.close_reason().is_some()) {
-                *peer = None;
-            }
-            if peer.is_none() {
-                match Peer::connect(source.node.clone(), id).await {
-                    Ok(session) => *peer = Some(session),
-                    Err(e) => {
-                        batch.error(format!("{} · {e:#}", tr("连接失败", "Connection failed")));
-                        if retryable(&e) {
-                            retry.extend(batch.jobs.drain(..).map(|job| (job.src, false)));
-                        }
-                    }
-                }
-            }
-            if let Some(session) = peer.as_ref() {
-                merge_changes(
-                    &mut retry,
-                    push_batch(folders, &mut batch, &args, session, &pacer).await,
-                );
-            }
+            merge_changes(
+                &mut retry,
+                push_batch(folders, &mut batch, &args, session, &pacer).await,
+            );
         }
         let mut save = std::mem::take(folders);
         (*folders, batch) = tokio::task::spawn_blocking(move || {
@@ -1376,6 +1489,9 @@ async fn drive(
                 force = true;
             }
             _ = sleep_until(deadline), if !interval.is_zero() => changes = None,
+            // Enabled watches only. An empty delta checks the receiver without
+            // walking local directories or rehashing unchanged files.
+            _ = sleep(ROOT_CHECK), if root.is_some() => changes = Some(Changes::new()),
             _ = events.ready.notified() => {
                 sleep(DEBOUNCE).await;
                 changes = Some(events.take());
@@ -2068,6 +2184,98 @@ mod tests {
     }
 
     #[test]
+    fn v1_manifest_omits_receive_root_and_stale_roots_cannot_publish() -> Result<()> {
+        let legacy = br#"{"Put":{"path":"a/b","len":0,"hashes":[]}}"#;
+        let request: Request = serde_json::from_slice(legacy)?;
+        assert_eq!(serde_json::to_vec(&request)?, legacy);
+        let dir = TestDir::new()?;
+        let new = dir.0.join("new");
+        let error = checked_inbox(&dir.0, new.to_str().unwrap(), Some(root_id(&dir.0))).unwrap_err();
+        assert!(retryable(&error));
+        assert!(!new.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_inbox_replays_an_unchanged_file_without_a_local_event() -> Result<()> {
+        use crate::term::protocol::ALPN;
+        use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
+        let bind = || {
+            Endpoint::builder(Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+        };
+        let (ep, host) = tokio::try_join!(bind(), bind())?;
+        let addr = iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (conn, incoming) = tokio::join!(ep.connect(addr, ALPN), async { host.accept().await.unwrap().await });
+        let incoming = incoming?;
+        let profile = TestDir::new()?;
+        let key = profile.0.join("device.key");
+        let source = TestDir::new()?;
+        fs::write(source.0.join("report.txt"), b"unchanged")?;
+        let (folder, args) = test_folder(&source.0)?;
+        let mut folders = [folder];
+        let first = TestDir::new()?;
+        let second = TestDir::new()?;
+        let mut peer = Peer {
+            ep,
+            conn: conn?,
+            idle: Mutex::new(Vec::new()),
+            receive_root: None,
+        };
+        let server = async {
+            // Probe, first put (reused for the second probe), second put.
+            for _ in 0..3 {
+                let (tx, mut rx) = incoming.accept_bi().await?;
+                assert_eq!(Open::decode(&read(&mut rx, OPEN).await?)?.what, What::FileSync);
+                serve(tx, rx, false, &key).await?;
+            }
+            anyhow::Ok(())
+        };
+        let sender = async {
+            let pacer = Pacer::new(args.kib_per_sec, Arc::new(Control::default()));
+            for (n, target) in [&first.0, &second.0].into_iter().enumerate() {
+                crate::rcy::Config {
+                    sync_receive: true,
+                    sync_root_dir: target.to_str().unwrap().into(),
+                    ..Default::default()
+                }
+                .save(&key)?;
+                peer.probe_root().await?;
+                assert_eq!(peer.receive_root, Some(root_id(target)));
+                let mut changes = Some(Changes::new());
+                bind_receive_root(&mut folders, peer.receive_root, &mut changes);
+                assert!(changes.is_none());
+                let mut batch = Batch::default();
+                folders[0].collect(0, &args, changes.as_ref(), false, &mut batch);
+                assert_eq!(batch.jobs.len(), 1);
+                assert_eq!(batch.jobs[0].cached.is_some(), n == 1);
+                assert!(
+                    push_batch(&mut folders, &mut batch, &args, &peer, &pacer)
+                        .await
+                        .is_empty()
+                );
+                assert_eq!((batch.pushed, batch.errors), (1, 0));
+                assert_eq!(fs::read(target.join("test/report.txt"))?, b"unchanged");
+                let cache = folders[0].cache.clone();
+                folders[0].index.save(&cache)?;
+                folders[0].index = SyncIndex::load(&cache)?;
+                assert!(!folders[0].index.bind_root(peer.receive_root));
+                folders[0].collect(0, &args, None, false, &mut batch);
+                assert!(batch.jobs.is_empty());
+            }
+            peer.close().await;
+            anyhow::Ok(())
+        };
+        timeout(Duration::from_secs(15), async { tokio::try_join!(server, sender) }).await??;
+        Ok(())
+    }
+
+    #[test]
     fn sync_requests_round_trip_list_and_put_manifests() {
         for request in [
             Request::List("项目".into()),
@@ -2075,6 +2283,7 @@ mod tests {
                 path: "项目/data.bin".into(),
                 len: BLOCK as u64 + 1,
                 hashes: vec![digest(&vec![0; BLOCK]), digest(&[1])],
+                receive_root: Some([7; 32]),
             },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();
@@ -2245,6 +2454,7 @@ mod tests {
             path: format!("folder/{}", "x".repeat(4000)),
             len: MAX_BYTES,
             hashes: vec![[255; 32]; (MAX_BYTES / BLOCK as u64) as usize],
+            receive_root: Some([255; 32]),
         };
         assert!(serde_json::to_vec(&manifest)?.len() <= MAX_FRAME);
         Ok(())
