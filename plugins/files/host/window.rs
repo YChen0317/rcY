@@ -147,7 +147,7 @@ impl Browser {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context) {
+    fn update_jobs(&mut self, ctx: &egui::Context) {
         self.local.update();
         self.remote.update();
         if let Some(picker) = &self.picker {
@@ -165,9 +165,13 @@ impl Browser {
         }
 
         self.queue.update(ctx, &self.worker, &mut self.local, &mut self.remote);
+        self.queue_idle = self.queue.idle();
+    }
+
+    fn update(&mut self, ctx: &egui::Context) {
+        self.update_jobs(ctx);
         // Coalesce destination refreshes for batches. A user may have
         // navigated elsewhere while the copy was in flight.
-        self.queue_idle = self.queue.idle();
         if self.queue_idle {
             for pane in [&mut self.local, &mut self.remote] {
                 if pane.can_refresh() {
@@ -269,6 +273,15 @@ impl host::LobbyApp for Browser {
     fn on_focus_lost(&mut self) {}
     fn exit_requested(&self) -> bool {
         self.closed || self.worker.bridge.closed()
+    }
+    fn background_tick(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        // Minimized windows receive no UI frames. Keep dispatching queued
+        // transfers, leaving directory refreshes for the next visible frame.
+        if self.exit_requested() || (self.picker.is_none() && self.queue.idle()) {
+            return None;
+        }
+        self.update_jobs(ctx);
+        (!self.queue_idle || self.picker.is_some()).then_some(Duration::from_millis(150))
     }
     fn on_close(&mut self, _ctx: &egui::Context) {
         self.closed = true;

@@ -356,6 +356,7 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    use super::super::host::LobbyApp;
     use super::*;
 
     #[test]
@@ -403,6 +404,41 @@ mod tests {
         queue.items[1].state.cancel();
         assert!(queue.idle());
         assert!(queue.items.iter().all(|t| matches!(t.state, State::Cancelled)));
+    }
+
+    #[test]
+    fn minimized_window_dispatches_the_next_transfer_without_drawing() {
+        let (bridge, requests, _guard) = Bridge::channel();
+        let ctx = egui::Context::default();
+        let mut browser = Browser::new(
+            bridge,
+            iroh::SecretKey::generate().public(),
+            "peer",
+            Path::new("device.key"),
+        );
+        assert_eq!(browser.background_tick(&ctx), None);
+        browser.queue.upload(vec!["one.txt".into(), "two.txt".into()], &browser.remote);
+        browser.queue.paused = true;
+        assert_eq!(browser.background_tick(&ctx), None);
+        assert!(requests.try_recv().is_err());
+        browser.queue.paused = false;
+        let (tx, result) = std::sync::mpsc::channel();
+        let (cancel, _pending) = oneshot::channel();
+        browser.queue.items[0].state = State::Running(Job {
+            result,
+            progress: Arc::new(Progress::default()),
+            cancel: Some(cancel),
+        });
+        assert!(browser.background_tick(&ctx).is_some());
+        tx.send(Ok(Response::Transferred("~/one.txt".into()))).unwrap();
+        assert!(browser.background_tick(&ctx).is_some());
+        let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(browser.queue.items[0].state, State::Done));
+        assert!(matches!(browser.queue.items[1].state, State::Running(_)));
+        browser.on_close(&ctx);
+        assert_eq!(browser.background_tick(&ctx), None);
+        browser.on_exit();
+        assert!(request.is_closed());
     }
 
     #[test]
