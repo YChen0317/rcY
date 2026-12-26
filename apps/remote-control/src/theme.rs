@@ -96,7 +96,7 @@ pub fn set_icon(hwnd: HWND) {
 /// Whether the lobby's window has the system's acrylic backdrop attached.
 static BACKDROP: AtomicBool = AtomicBool::new(false);
 /// Whether the lobby's active DXGI swap chain preserves alpha for DWM glass
-/// (`Sequential` = true, `FlipDiscard` with `DXGI_ALPHA_MODE_IGNORE` = false).
+/// (DirectComposition preserves alpha, the opaque HWND fallback ignores it).
 static LOBBY_SWAP_ALPHA: AtomicBool = AtomicBool::new(true);
 /// Whether Windows' system-wide "Transparency effects" toggle is on
 /// (`Personalize\EnableTransparency`). Read once and again on `WM_SETTINGCHANGE`.
