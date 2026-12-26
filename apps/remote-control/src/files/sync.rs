@@ -144,6 +144,17 @@ struct Replacement {
 }
 
 impl Replacement {
+    #[cfg(unix)]
+    fn open_parent(path: &Path) -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        // macOS rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY, which covers every component.
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY;
+        OpenOptions::new().read(true).custom_flags(flags).open(path)
+    }
+
     fn create(dir: &Dir, len: u64) -> Result<Self> {
         ensure!(dir.free()? >= len, "not enough disk space");
         let name = format!(".{:032x}.rcpart", super::nonce()?);
@@ -162,16 +173,8 @@ impl Replacement {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::{
-                fs::OpenOptionsExt,
-                io::{AsRawFd, FromRawFd},
-            };
-            #[cfg(not(target_os = "macos"))]
-            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
-            // macOS rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY, which covers every component.
-            #[cfg(target_os = "macos")]
-            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY;
-            let parent = OpenOptions::new().read(true).custom_flags(flags).open(&dir.path)?;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let parent = Self::open_parent(&dir.path)?;
             let name = std::ffi::CString::new(name)?;
             // SAFETY: live parent descriptor, NUL-terminated name, exclusive new file.
             let fd = unsafe {
@@ -223,10 +226,20 @@ impl Replacement {
     fn publish(mut self, dest: &Path, replace: bool) -> Result<()> {
         #[cfg(unix)]
         {
-            use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+            use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::AsRawFd};
             let target = std::ffi::CString::new(dest.file_name().unwrap().as_bytes())?;
             let fd = self.parent.as_raw_fd();
             self.check_temp()?;
+            // A pinned directory can itself be moved out of the inbox. For
+            // a new file, a missing or replaced parent also looks like ENOENT.
+            let pinned = self.parent.metadata()?;
+            let current = Self::open_parent(dest.parent().context("missing destination parent")?)
+                .and_then(|parent| parent.metadata());
+            ensure!(current.is_ok_and(|m| m.dev() == pinned.dev() && m.ino() == pinned.ino()),
+                "permanent: {}", tr(
+                    "传输期间目标目录已更改，请确认后再同步",
+                    "Destination directory changed during transfer. Check it before syncing again."
+                ));
             // SAFETY: both names are single components in the same open directory.
             #[cfg(target_os = "macos")]
             let result = unsafe {
@@ -379,6 +392,8 @@ impl ReceivePolicy {
                 "传输期间目标文件已更改，请确认后再同步",
                 "Destination changed during transfer. Check it before syncing again."
             ));
+            #[cfg(windows)]
+            if let Some(logon) = self.logon { logon.verify_before_publish()?; }
             self.check_owner()?;
             temp.publish(dest, previous.is_some())
         })
@@ -1444,12 +1459,31 @@ struct Source<'a> {
     node: client::NodeQuery,
 }
 
-fn bind_receive_root(folders: &mut [Folder], root: Option<[u8; 32]>, changes: &mut Option<Changes>) {
+fn resume_scan(changes: &mut Option<Changes>, force: &mut bool, extra: Changes, limit: usize) {
+    // A failed connection has not scanned the dequeued paths yet. Preserve
+    // them across retries so an unchanged timestamp cannot mask an edit.
+    if let Some(pending) = changes {
+        merge_changes(pending, extra);
+        if pending.len() > limit {
+            *changes = None;
+            *force = true;
+        }
+    } else if !extra.is_empty() {
+        // A full scan was already pending when a new edit woke the watch.
+        *force = true;
+    }
+}
+
+fn bind_receive_root(
+    folders: &mut [Folder], root: Option<[u8; 32]>, changes: &mut Option<Changes>, force: &mut bool,
+) {
     for folder in folders {
         // An edit in one file, or a probe with no local changes, must reconcile
         // the entire tree when previous confirmations refer to another inbox.
         if folder.index.bind_root(root) {
-            *changes = None;
+            // An inbox switch invalidates confirmations but retains cached
+            // hashes. Never discard a stronger, explicit edit notification.
+            *force |= changes.take().is_some_and(|paths| !paths.is_empty());
         }
     }
 }
@@ -1538,20 +1572,27 @@ async fn drive(
                     return Err(e);
                 }
                 let transient = retryable(&e);
-                tokio::select! {
-                    _ = control.now.notified() => force = true,
+                let extra = tokio::select! {
+                    _ = control.now.notified() => {
+                        changes = None;
+                        force = true;
+                        continue;
+                    }
                     _ = events.ready.notified(), if !transient => {
                         sleep(DEBOUNCE).await;
-                        events.take();
+                        events.take()
                     }
-                    _ = sleep(backoff), if transient => backoff = (backoff * 2).min(IO_WAIT),
-                }
-                changes = None;
+                    _ = sleep(backoff), if transient => {
+                        backoff = (backoff * 2).min(IO_WAIT);
+                        Changes::new()
+                    }
+                };
+                resume_scan(&mut changes, &mut force, extra, args.max_files as usize);
                 continue;
             }
         };
         let root = session.receive_root;
-        bind_receive_root(folders, root, &mut changes);
+        bind_receive_root(folders, root, &mut changes, &mut force);
         let full = changes.is_none();
         let mut scan = std::mem::take(folders);
         let scan_args = args.clone();
@@ -2629,8 +2670,10 @@ mod tests {
                 peer.probe_root().await?;
                 assert_eq!(peer.receive_root, Some(root_id(target)));
                 let mut changes = Some(Changes::new());
-                bind_receive_root(&mut folders, peer.receive_root, &mut changes);
+                let mut force = false;
+                bind_receive_root(&mut folders, peer.receive_root, &mut changes, &mut force);
                 assert!(changes.is_none());
+                assert!(!force);
                 let mut batch = Batch::default();
                 folders[0].collect(0, &args, changes.as_ref(), false, &mut batch);
                 assert_eq!(batch.jobs.len(), 1);
@@ -2842,6 +2885,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn moved_destination_parent_never_receives_staged_file() -> Result<()> {
+        for recreate in [false, true] {
+            let dir = TestDir::new()?;
+            let profile = TestDir::new()?;
+            let owner = Arc::new(());
+            let inbox = dir.0.join("inbox");
+            let parent = inbox.join("sub");
+            let moved = dir.0.join("outside");
+            fs::create_dir_all(&parent)?;
+            let policy = receive_policy(&profile, &inbox, &owner)?;
+            let path = parent.join("new.txt");
+            let error = receive_file(&policy, &path, 3, &[digest(b"new")], |_| Ok(()), || {
+                fs::rename(&parent, &moved)?;
+                if recreate { fs::create_dir(&parent)?; }
+                Ok(b"new".to_vec())
+            }).unwrap_err();
+            assert!(!retryable(&error), "{error}");
+            assert!(!path.exists());
+            // Even after a rename, cleanup must use the original directory.
+            assert_eq!(fs::read_dir(&moved)?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn competing_receivers_cannot_publish_to_the_same_path() -> Result<()> {
         let dir = TestDir::new()?;
         let profile = TestDir::new()?;
@@ -2883,6 +2952,42 @@ mod tests {
         folder.collect(0, &args, Some(&Changes::from([(src, false)])), false, &mut events);
         assert_eq!(events.jobs.len(), 1);
         assert_eq!(events.jobs[0].cached.as_ref(), Some(&after));
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_preserves_notifications_for_same_size_same_time_edits() -> Result<()> {
+        let dir = TestDir::new()?;
+        let (mut folder, mut args) = test_folder(&dir.0)?;
+        args.watch = true;
+        args.verify = false;
+        let first = dir.0.join("first");
+        let second = dir.0.join("second");
+        for path in [&first, &second] {
+            fs::write(path, b"old")?;
+            let time = path.metadata()?.modified()?;
+            folder.index.record(folder.relative(path)?, prepare(path, MAX_BYTES)?, true);
+            fs::write(path, b"new")?;
+            File::options().write(true).open(path)?.set_modified(time)?;
+        }
+        let mut force = args.verify;
+        let mut pending = Some(Changes::from([(first, false)]));
+        let limit = args.max_files as usize;
+        // A transient failure, then a new edit waking a rejected session.
+        resume_scan(&mut pending, &mut force, Changes::new(), limit);
+        resume_scan(&mut pending, &mut force, Changes::from([(second, false)]), limit);
+        let mut batch = Batch::default();
+        folder.collect(0, &args, pending.as_ref(), force, &mut batch);
+        assert_eq!((batch.errors, batch.jobs.len()), (0, 2));
+        for job in batch.jobs {
+            assert_eq!(job.cached.unwrap().block_hashes, [digest(b"new")]);
+        }
+        // A full scan must also rehash if it supersedes unprocessed edits.
+        bind_receive_root(&mut [folder], Some([7; 32]), &mut pending, &mut force);
+        assert!(pending.is_none() && force);
+        force = false;
+        resume_scan(&mut pending, &mut force, Changes::from([(dir.0.clone(), true)]), limit);
+        assert!(pending.is_none() && force);
         Ok(())
     }
 
