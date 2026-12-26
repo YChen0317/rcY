@@ -41,7 +41,7 @@ pub(super) fn bounded_wan_candidates(addrs: impl IntoIterator<Item = SocketAddr>
     out
 }
 
-/// Only for dial-live-wan. The current selected path is independent of the
+/// For dial-live-wan and direct retries. The current selected path is independent of the
 /// last hello's lifetime, but neither source may introduce a new WAN IP.
 pub(super) fn fresh_wan_hints(st: &St, id: &EndpointId) -> Vec<SocketAddr> {
     let Some(d) = st.store.get(id).filter(|d| !d.tell) else { return Vec::new() };
@@ -500,12 +500,7 @@ impl Shared {
             if !version.is_empty() {
                 p.version = version;
             }
-            if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
-                p.conn = Some(conn.clone());
-                p.rtt_filter.reset();
-                p.public_since = None;
-                p.since = Some(Instant::now());
-            }
+            p.consider_meet(conn);
         }
         match sent {
             meet::EVENT_REMEMBER => {
