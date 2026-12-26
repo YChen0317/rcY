@@ -48,6 +48,8 @@ pub struct BgAmbient {
 pub trait LobbyApp {
     const IS_LOBBY: bool = true;
     fn exit_requested(&self) -> bool { false }
+    /// Advance pending work without a UI frame. Idle windows need no timer.
+    fn background_tick(&mut self, _ctx: &egui::Context) -> Option<Duration> { None }
     fn clear_color(&self) -> [f32; 4];
     fn bg_ambient(&self) -> BgAmbient;
     fn ui(&mut self, ui: &mut egui::Ui);
@@ -657,14 +659,18 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
             event_loop.exit();
             return;
         }
-        tray::set_drawable(host.drawable());
+        let drawable = host.drawable();
+        tray::set_drawable(drawable);
         if let Some(when) = host.next_repaint
             && when <= Instant::now()
         {
             host.next_repaint = None;
-            if host.drawable() {
+            if drawable {
                 host.window.request_redraw();
             }
+        }
+        if !drawable && let Some(delay) = host.app.background_tick(&host.egui_ctx) {
+            host.schedule_repaint(Instant::now() + delay);
         }
         event_loop.set_control_flow(match host.next_repaint {
             Some(when) => ControlFlow::WaitUntil(when),
