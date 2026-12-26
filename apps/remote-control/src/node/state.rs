@@ -301,6 +301,42 @@ impl Shared {
     }
 }
 
+/// A relay-only Meet can still be live after the card becomes Unreachable.
+pub(super) enum LanMeet {
+    Missing,
+    RelayOnly,
+    UpgradeToPhysical,
+    IncomingFromOtherAddr,
+    Direct,
+}
+
+impl Peer {
+    /// Returns (offer the address to iroh, wake our own client dial).
+    pub(super) fn observe_lan(&mut self, addr: SocketAddr, route: LanMeet) -> (bool, bool) {
+        let changed = self.lan.is_none_or(|(a, _)| a != addr);
+        let appeared = changed || !self.on_lan();
+        self.lan = Some((addr, Instant::now()));
+        if matches!(route, LanMeet::Missing) {
+            if changed {
+                self.redial = self.redial.wrapping_add(1);
+            }
+            return (false, appeared || !self.running);
+        }
+
+        // Incoming Meet connections can't open QUIC paths. Wake the local
+        // client too, without invalidating an authenticated Meet.
+        let upgrade = matches!(route, LanMeet::RelayOnly | LanMeet::UpgradeToPhysical)
+            && (appeared || self.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN));
+        if upgrade {
+            self.last_lan_upgrade = Some(Instant::now());
+        }
+        let probe = appeared || matches!(route, LanMeet::RelayOnly) || upgrade;
+        // A peer can restart on a new port before the old inbound path expires.
+        let moved = appeared && matches!(route, LanMeet::IncomingFromOtherAddr);
+        (probe, moved || upgrade || !self.running)
+    }
+}
+
 /// Looks for devices on the LAN while the lobby is open.
 pub(super) async fn discovery_loop(sh: Arc<Shared>) {
     let mut logged = BTreeSet::new();
@@ -357,9 +393,6 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 }
                 let forgotten = st.store.is_forgotten(&f.id);
                 let p = st.peers.entry(f.id).or_insert_with(Peer::new);
-                let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
-                let was_seen = p.on_lan();
-                p.lan = Some((f.addr, Instant::now()));
                 if f.form != proto::FORM_UNKNOWN {
                     p.form = f.form;
                 }
@@ -369,35 +402,19 @@ pub(super) async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
-                let live_conn = p.conn.as_ref().filter(|c| c.close_reason().is_none());
-                let no_direct = live_conn.is_some_and(|c| !net::has_direct_path(c));
-                let cur_direct = live_conn.and_then(net::direct_addr);
-                let upgrade_to_physical = found_is_physical
-                    && cur_direct.is_some_and(|a| a != f.addr && !rc_net::select::is_physical_on_link(a));
-                let cooldown_ok = !was_seen
-                    || addr_changed
-                    || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN);
-                if let Some(conn) = live_conn
-                    && (!was_seen
-                        || addr_changed
-                        || !net::has_direct_path(conn)
-                        || (upgrade_to_physical && cooldown_ok))
-                {
+                let route = match p.conn.as_ref().filter(|c| c.close_reason().is_none()) {
+                    None => LanMeet::Missing,
+                    Some(c) if !net::has_direct_path(c) => LanMeet::RelayOnly,
+                    Some(c) if found_is_physical => match net::direct_addr(c) {
+                        Some(a) if a != f.addr && !rc_net::select::is_physical_on_link(a) => LanMeet::UpgradeToPhysical,
+                        Some(a) if a != f.addr && c.side().is_server() => LanMeet::IncomingFromOtherAddr,
+                        _ => LanMeet::Direct,
+                    },
+                    Some(_) => LanMeet::Direct,
+                };
+                let (probe, kick) = p.observe_lan(f.addr, route);
+                if probe {
                     try_direct.push((f.id, f.addr));
-                }
-                // Just appeared or moved to a new port: abort any stale dial and try now.
-                // Also wake `peer_loop` (rate-limited) when the card is Online only over
-                // a relay or non-physical overlay (e.g. an incoming server-side connection
-                // where `try_direct_addr` is a no-op) so our own client-side dial can
-                // upgrade directly over physical LAN.
-                let online = matches!(p.status, Status::Online { .. });
-                let lan_upgrade = (no_direct || upgrade_to_physical) && cooldown_ok;
-                if lan_upgrade {
-                    p.last_lan_upgrade = Some(Instant::now());
-                }
-                let kick = ((!was_seen || addr_changed) && !online) || lan_upgrade || !p.running;
-                if addr_changed && !online {
-                    p.redial = p.redial.wrapping_add(1);
                 }
                 if kick {
                     sh.ensure(&mut st, f.id);

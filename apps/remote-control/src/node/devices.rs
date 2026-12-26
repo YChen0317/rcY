@@ -11,7 +11,7 @@ fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
     let port6 = socks.iter().find(|a| a.is_ipv6()).map(|a| a.port());
     let (mut phys_v6, mut overlay_v6, mut gw4, mut phys_other4, mut overlay4) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for i in netdev::get_interfaces() {
+    for i in discovery::lan_interfaces() {
         if !i.is_up() || i.is_loopback() {
             continue;
         }
@@ -531,8 +531,7 @@ impl Node {
     pub(super) fn retry(&self, id: EndpointId) -> String {
         let mut st = self.sh.st.lock().unwrap();
         if let Some(p) = st.peers.get_mut(&id) {
-            // Wake alone is intentionally ignored during a dial unless its
-            // generation changed. A user's Retry must abandon that attempt.
+            // A user's Retry must abandon even a dial with unchanged addresses.
             p.redial = p.redial.wrapping_add(1);
             if let Some(c) = p.conn.take() {
                 c.close(0u32.into(), b"retry");
