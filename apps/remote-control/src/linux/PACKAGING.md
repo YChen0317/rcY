@@ -1,6 +1,6 @@
 # Linux package baseline
 
-The Release workflow builds each flavor natively on amd64 and arm64. Choose one:
+When the [Release workflow](../../../../.github/workflows/release.yml) includes Linux, it builds each flavor natively on amd64 and arm64.
 
 | Artifact | Published format | Build | Host support |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ For headless use `headless` and omit the suffix. For modern desktop omit both fl
 
 ## System FFmpeg
 
-Desktop loads one matching set of system FFmpeg libraries at runtime. Supported majors (`libavcodec` / `libavutil` / `libswscale`) are 58/56/5 for FFmpeg 4.x, 59/57/6 for 5.x, 60/58/7 for 6.x, and 61/59/8 for 7.x. Do not mix ABI sets or symlink incompatible majors. If H.264 encoding is unavailable on a minimal Debian-family install, check the distro's matching `libavcodec-extra*` variant for encoder support where available. Run the codec self-test again after installation.
+Desktop loads one matching set of system FFmpeg libraries at runtime. Supported majors (`libavcodec` / `libavutil` / `libswscale`) are 58/56/5 for FFmpeg 4.x, 59/57/6 for 5.x, 60/58/7 for 6.x, 61/59/8 for 7.x, and 62/60/9 for 8.x. See the [ABI dispatch table](ffmpeg_dispatch.c). Do not mix ABI sets or symlink incompatible majors. If H.264 encoding is unavailable on a minimal Debian-family install, check the distro's matching `libavcodec-extra*` variant for encoder support where available. Run the codec self-test again after installation.
 
 Packages depend on the distribution's shared libraries and do not bundle them. The project is `AGPL-3.0-only`; dynamic linking by itself does not decide redistribution obligations or H.264 patent coverage. Do not label this build LGPL-only or publish it without reviewing the exact system-library build and applicable distribution obligations. See [FFmpeg's licensing checklist](https://ffmpeg.org/legal.html) and [Ubuntu Noble libavcodec60](https://packages.ubuntu.com/noble/libavcodec60).
 

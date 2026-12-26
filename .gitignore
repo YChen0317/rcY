@@ -2,8 +2,7 @@ target/
 /rc-relay-state/
 /measurements-raw
 /docs/*
-!/docs/RCY_MOD_GUIDE.md
-!/docs/RELEASE_CHECKLIST.md
+!/docs/*.md
 !/docs/index.html
 !/docs/desktop.html
 !/docs/android.html
@@ -23,3 +22,11 @@ target/
 /target-*/
 /video/
 .agent-bridge/
+
+# Local editor, Python and signing files
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+*.jks
+*.keystore

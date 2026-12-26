@@ -2,6 +2,8 @@
 
 本仓库用于独立开发和长期维护。默认用中文向用户汇报，代码、提交和文档沿用项目原有语言与风格。以用户指定的目标和验收条件为准。
 
+[按功能找代码](#9-rcy-项目速查) · [开发与测试](docs/DEVELOPMENT.md) · [发布验收](docs/RELEASE_CHECKLIST.md)
+
 ## 1. 判断本次任务
 
 - **只提 Issue**：先查重，整理现象、环境、复现步骤、预期与实际结果、验收条件。按授权创建或补充工单，到此停止。
@@ -97,86 +99,46 @@ gh pr list -R OWNER/REPO --state open
 
 最终汇报优先给出结论和可用成果，附 Issue / PR 链接、提交号、实际测试结果、未验证项和剩余风险。未完成的工作写清阻碍及恢复步骤。不要把本地修改、已推送、已合并、已发布混为同一状态。
 
+## 9. rcY 项目速查
 
-# Remote Control 项目速查
+收到一句话需求时，先确定平台、主控端和被控端、触发动作与预期结果。能从代码确认的细节直接处理。先看目标平台的 `cfg`、Cargo features 和相邻测试，按用户描述的操作复测。
 
-## Workspace 结构
+rcY 桌面端可主控或被控，Android 和 iOS 仅主控。桌面端给 Claude Code / Codex 安装的远控 Skill 由 [term/skill.rs](apps/remote-control/src/term/skill.rs) 生成。
 
-- **全平台通用底座（`crates/`）**
-  - `crates/rc-ident`：设备密钥、连接码（`rc1…`）与中转码（`rcr1…`）编解码
-  - `crates/rc-proto`：纯协议消息、剪贴板协议与乱序重排（零 iroh/tokio/opus 依赖，由 `crates/rc-proto/tests/crate_dag.rs` 守卫）
-  - `crates/rc-stream`：视频流分片、FEC 纠错、速率控制与发包调度
-  - `crates/rc-audio`：跨平台 Opus 编解码与音频冗余处理
-  - `crates/rc-net`：iroh QUIC 建连、多路径/多中转选路、拥塞控制与局域网发现
-  - `crates/rc-node`：节点公共层（`peer_book` 通讯录、`policy` 准入策略、`doctor` 网络诊断探针）
-  - `crates/rc-viewer`：主控端通用会话核心（控制指令、视频/音频接收、剪贴板同步、`session` 生命周期）
-- **移动端公共引擎与薄桥接**
-  - `crates/rc-mobile`：Android / iOS 共用移动引擎（`engine.rs`、`store.rs`、`doctor.rs`、`net_util.rs`）
-  - `crates/rc-android`：薄 JNI 桥接层（`src/lib.rs` → `librc_android.so`），委托给 `rc-mobile`
-  - `crates/rc-ios`：薄 C ABI 桥接层（`src/lib.rs` → `librc_ios.a`），独立于 `rc-android`，委托给 `rc-mobile`
-- **各端应用与服务端（`apps/`）**
-  - `apps/remote-control`：Windows / macOS 主控 + 被控桌面端（大厅、远程桌面、音频、终端、后台服务、CLI；macOS 平台实现在 `src/mac/`，打包脚本 `macos/make-app.sh`）
-  - `apps/rc-relay`：自建私有中转服务器（Docker 镜像 + TUI 管理）
-  - `apps/rc-android`：Android 主控端（Kotlin + Jetpack Compose + Gradle）
-  - `apps/rc-ios`：iOS / iPadOS 主控端（Swift / Xcode，桥接校验 `scripts/check-bridge.py`）
-- `vendor/iroh` / `vendor/iroh-relay`：带补丁的 P2P 传输与中转依赖（见各自 `PATCHES.md`）
+以 `apps/`、`crates/`、`plugins/` 开头的路径相对仓库根目录，其余桌面路径相对 [apps/remote-control/src/](apps/remote-control/src/)。更多入口见[开发指南](docs/DEVELOPMENT.md)，功能和配置见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md)。
 
-## 按模块定位关键文件
-
-- **多路径 / 多中转选路与建连**：`crates/rc-net/src/select.rs`、`crates/rc-net/src/net.rs`
-- **节点、通讯录与网络诊断**：`crates/rc-node/src/`、`apps/remote-control/src/node/`
-- **桌面端主控会话与窗口/工具栏**：`crates/rc-viewer/src/session.rs`、`apps/remote-control/src/view/`、`apps/remote-control/src/window/`、`apps/remote-control/src/toolbar/`
-- **桌面端被控会话与平台适配**：`apps/remote-control/src/host.rs`、`apps/remote-control/src/inject.rs`、`apps/remote-control/src/vdisplay/`、`apps/remote-control/src/privacy/`、`apps/remote-control/src/mac/`
-- **中转策略与 UDP 快速通道**：`apps/rc-relay/src/policy.rs`、`vendor/iroh-relay/src/udp_relay.rs`
-- **Android 触控手势与全屏界面**：`apps/rc-android/app/src/main/java/com/rc/android/ui/TouchGestureLogic.kt`、`apps/rc-android/app/src/main/java/com/rc/android/ui/FullscreenScreen.kt`（及同目录拆分模块）
-- **Android 前台保活服务**：`apps/rc-android/app/src/main/java/com/rc/android/state/SessionService.kt`
-- **移动端引擎与桥接入口**：`crates/rc-mobile/src/engine.rs`、`crates/rc-android/src/lib.rs`、`crates/rc-ios/src/lib.rs`
-
-## rcY 扩展
-
-具体用法与分平台测试见 [rcY 开发指南](docs/RCY_MOD_GUIDE.md)。下表中桌面路径均相对 `apps/remote-control/src/`。
-
-| 功能 | 入口 |
+| 用户提到 | 从这里读起 |
 | --- | --- |
-| 配置、场景和托盘 | `rcy.rs`、`rcy/manager.rs`、`rcy/scenes.rs`、`node/request.rs`、`lobby/ui/rcy_panel.rs`、`lobby/tray.rs`、`mac/lobby_tray.rs` |
-| KVM 和 WSL | `node/hosting.rs`、`term/kvm/{mod,daemon,network,windows,mac}.rs`、`term/wsl.rs`、`term/client.rs`、`term_proc.rs` |
-| 文件与剪贴板 | `files/{browser,sync,sync_config,sync_index}.rs`、`clipsync.rs`、`clipboard.rs`、`mac/clipboard.rs` |
-| 隐私与显示 | `privacy/mod.rs`、`vdisplay/manager.rs`、`quality.rs`、`view/control.rs`，共用状态在 `crates/rc-viewer/src/display_memory.rs` |
-| 扩展协议 | `term/protocol.rs` 和 `crates/rc-proto/src/extensions.rs` 定义通道与 READY。旧端需要兼容处理 |
-| 更新与发布 | `release.rs`、`update.rs`、`.github/workflows/{rcy-ci,release,rc-relay-docker}.yml` |
+| 大厅、托盘、设置不生效 | `lobby/ui/`、`lobby/backend.rs`、`rcy.rs`、`rcy/manager.rs`、`rcy/scenes.rs`、`node/request.rs` |
+| 配对、免确认、锁屏、撤权 | `crates/rc-ident/`、`crates/rc-node/src/policy.rs`、`node/hosting.rs`、`sessions.rs` |
+| 黑屏、延迟、切屏、缩放 | `host.rs`、`view/`、`crates/rc-viewer/src/`、`crates/rc-stream/`、`privacy/`、`vdisplay/` |
+| 键鼠穿屏、快捷键、输入法 | `plugins/kvm/host/`、`window/input.rs`、`mac/viewer.rs`、`keys.rs`、`inject.rs` |
+| 终端、WSL SSH、CLI | `main.rs`、`term/protocol.rs`、`term/client.rs`、`term/host.rs`、`plugins/ssh/host/wsl.rs` |
+| 拖放、同步、剪贴板 | `plugins/files/host/browser.rs`、`plugins/files/host/sync*.rs`、`clipsync.rs`、`clipfiles.rs` |
+| 手机、平板 | `apps/rc-android/`、[iOS 开发说明](apps/rc-ios/README.md)、共享引擎 `crates/rc-mobile/` |
+| 直连、中转、网络诊断 | `crates/rc-net/`、`crates/rc-node/src/doctor/`、`apps/rc-relay/` |
 
-日常排查用 `remote-control kvm detect`、`remote-control kvm status`、`remote-control rcy-config --help`、`remote-control wsl-tunnel --help` 和 `remote-control sync --help`。`remote-control wsl-ssh-config laptop` 生成 SSH 配置。`rcy.json`、`rcy-sync.json` 和同步索引跟随当前设备密钥目录。调试时让测试配置使用单独的目录。
+### 容易引入回归的地方
 
-## 构建与测试命令
+- `plugins/kvm/`、`plugins/ssh/`、`plugins/files/` 是锁定版本的源码快照。修改插件时先在对应的[源仓库](plugins/README.md)开发和测试，再用 `python3 tools/plugins.py update` 导入提交，核对快照及锁文件。
+- [依赖测试](crates/rc-proto/tests/crate_dag.rs)限制跨 crate 依赖。`rc-node` 与 `rc-viewer` 互不依赖，iOS 和 Android 各自桥接 `rc-mobile`。纯协议层不引入网络运行时或音频编解码器。
+- 扩展通道保留已有编号，逐条做准入检查，匹配完整 `READY` 后再发数据。测试拒绝、断开、撤权和旧端降级。后台任务不能借用桌面控制权。
+- 拖放遇到重名时保留原文件。单向同步可以替换同路径文件，源端删除不传到接收端。用临时目录、独立测试密钥和样本验证，避免影响个人目录、生产设备或活动服务。日志和提交中不放密钥、配对码或签名材料。
+- [Cargo.toml](Cargo.toml) 引用了本地补丁。改 `vendor/` 前查对应的 `PATCHES.md` 和构建引用，保留第三方许可。构建产物、签名、发版和上游合并按明确需求处理。
 
-**默认原则**：日常开发、改代码验证与本地真机调试**一律走最轻快的调试构建**（`cargo check` / `debug` / `assembleDebug`）。`release` 与 `android-dist` 开启了 `lto = "fat"` + `codegen-units = 1`，编译极慢，**仅在用户明确要求打包发布、发版或测试最终包体/极限性能时使用**。
+### 最小验证
 
-### 日常调试（默认）
+从仓库根目录按改动选择。日常用 debug 和 `--locked`。完整平台条件及回归场景见[构建与测试](docs/DEVELOPMENT.md#构建与测试)。
 
-```bash
-# 在仓库根目录运行
+```sh
+python3 tools/plugins.py check
+cargo test --locked -p rcy-kvm-plugin -p rcy-ssh-plugin -p rcy-files-plugin
 cargo test --locked -p rc-ident -p rc-proto -p rc-stream
 cargo test --locked -p rc-mobile -p rc-viewer --lib
-cargo test --locked -p remote-control --no-default-features
-
-# Windows 或 macOS 的桌面调试构建
-cargo check --locked -p remote-control --tests
-cargo build --locked -p remote-control
-
-# Android：Rust 调试动态库（不加 --release / --profile）+ 调试 APK（跳过 R8 混淆）
-cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build --locked -p rc-android
-gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
-gradle --no-daemon -p apps/rc-android :app:assembleDebug
+cargo test --locked -p remote-control --no-default-features  # Linux 无头版
+cargo check --locked -p remote-control --tests              # 目标桌面平台
+python3 -I apps/rc-ios/scripts/check-bridge.py               # iOS 接口
+git diff --check
 ```
 
-### 发布构建（仅发版时使用）
-
-```bash
-# Windows 发布构建
-cargo build --release -p remote-control
-
-# Android 发布动态库与 APK（发布时务必设置 RC_BUILD_VERSION）
-cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build --profile android-dist -p rc-android
-RC_BUILD_VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rc-android") | .version') \
-  gradle --no-daemon -p apps/rc-android :app:assembleRelease
-```
+无头版没有桌面界面。修改 Windows 或 macOS 的 KVM、同步、隐私屏时，如无法在对应系统验证，请标明缺口。纯文档修改检查相对链接、图片、锚点和示例，核对 `git status` 中的新文件。
