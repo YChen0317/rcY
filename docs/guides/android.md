@@ -4,7 +4,7 @@
 
 用 Android 手机或平板控制 Windows、macOS 或 Linux 电脑（连接 Mac 时自动切换 Mac 键位与快捷键）。手机只做主控，不能被控。
 
-- 安装：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载最新 `remote-control.apk`（约 7.4 MB）。要求 Android 10 及以上、64 位（arm64）。
+- 安装：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载最新 `remote-control.apk`。要求 Android 10 及以上、64 位（arm64）。
 - 更新：右上角齿轮 →「检查更新」。只在你点的时候检查，不会自己弹提示。部分系统（如 ColorOS）安装时会弹风险提示并要求输入锁屏密码，这是系统行为。
 - 外观与语言：右上角齿轮 →「外观与语言」，支持切换 **跟随系统 / 浅色 / 深色** 与 **跟随系统 / 中文 / English**。
 
@@ -110,3 +110,12 @@
   - **视角转不动时**：在控制中心开启 **「游戏鼠标」**，或直接按 `Ctrl+Alt+Shift+G` 手动锁定指针。
   - **键盘 `Esc` 键**：短按正常传给电脑（用于游戏菜单 / 取消），**长按 1 秒**强制释放鼠标指针。
 - **蓝牙 / 有线手柄与虚拟手柄**：最多支持 4 槽 Xbox 360 手柄与震动回传（被控端按需安装 ViGEmBus 驱动）；无实体手柄时可点胶囊右侧手柄图标开启屏幕虚拟手柄，在控制中心支持自定义按键布局、大小与触感震动，并可进入编辑模式本地试用手感。
+
+使用虚拟键鼠时，可从 FPS 或 MMO 预设开始，调整按键位置、轮盘、连发和陀螺仪瞄准，再用分享码导入或导出布局。
+
+<p align="center">
+  <img src="../images/android-gamepad.png" width="376" alt="Android 屏幕虚拟手柄" />
+  <img src="../images/android-kbm.png" width="376" alt="Android 虚拟键鼠" />
+  <br />
+  <sub>左：屏幕虚拟手柄（Xbox 360，支持震动与自定义布局） · 右：虚拟键鼠（FPS / MMO 预设、轮盘、连发、陀螺仪与分享码）</sub>
+</p>

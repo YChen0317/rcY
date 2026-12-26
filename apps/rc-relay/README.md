@@ -11,20 +11,12 @@ Remote Control 的私有中转服务，仅转发自有设备的端到端加密�
 
 ## Docker 部署
 
-使用 [deploy/docker-compose.yml](deploy/docker-compose.yml)：
+在安装了 Docker Compose 的 Linux 主机上，从仓库根目录使用[现成的配置文件](deploy/docker-compose.yml)启动中转。动态公网地址参见[家宽部署指南](../../docs/guides/home-relay.md)。
 
-```yaml
-services:
-  rc-relay:
-    image: ghcr.io/ychen0317/rc-relay:latest
-    container_name: rc-relay
-    restart: unless-stopped
-    network_mode: host
-    volumes:
-      - rc-relay:/var/lib/rc-relay
+中转镜像由独立的 `relay-v*` 标签发布。Compose 默认使用稳定版 `latest`。部署候选版时，先确认已发布对应镜像，再把镜像标签改为候选版的版本号。
 
-volumes:
-  rc-relay:
+```sh
+docker compose -f apps/rc-relay/deploy/docker-compose.yml up -d
 ```
 
 1. 放行 `7843/TCP` + `7843/UDP`（中转与控制，UDP 数据通道加速，不通自动回退 TCP）和 `7842/UDP`（辅助打洞）。
@@ -74,6 +66,8 @@ volumes:
 
 容器内执行 `ui`（或宿主机执行 `docker exec -it rc-relay ui`）进入终端管理界面，移除设备或踢出访客 1 秒内生效。
 
+![中转管理界面](../../docs/images/relay-tui.png)
+
 | 命令 | 说明 |
 | --- | --- |
 | `rc-relay serve [--public …]` | 启动中转服务并打印初始中转码 |
@@ -86,20 +80,29 @@ volumes:
 
 ## 二进制编译与调试
 
-**编译与 systemd 部署：**
+在仓库根目录编译调试版。部署时再加 `--release`。
 
 ```bash
-cargo build --release -p rc-relay
+cargo build --locked -p rc-relay
 ```
 
 systemd 服务文件见 [deploy/rc-relay.service](deploy/rc-relay.service)，配置文件模板见 [deploy/config.example.toml](deploy/config.example.toml)。
 
-**连通性自检：**
+### 连通性自检
+
+[测试程序](examples/relay_check.rs)会覆盖并清空测试成员的访客列表。只使用临时成员。把环境变量 `RELAY_CODE` 和 `RELAY_URL` 分别设为测试中转码和对应的 HTTPS 地址，测试后在中转界面移除临时成员。
 
 ```bash
-cargo run --release -p rc-relay --example relay_check -- keygen owner.key
-cargo run --release -p rc-relay -- claim <中转码> --key owner.key --name check
-cargo run --release -p rc-relay --example relay_check -- run https://relay.example.com:7843 owner.key
+(
+  set -eu
+  test -n "$RELAY_CODE" && test -n "$RELAY_URL" || exit 1
+  test_dir=$(mktemp -d)
+  key="$test_dir/owner.key"
+  trap 'rm -f "$key" && rmdir "$test_dir"' EXIT
+  cargo run --locked -p rc-relay --example relay_check -- keygen "$key"
+  cargo run --locked -p rc-relay -- claim "$RELAY_CODE" --key "$key" --name check
+  cargo run --locked -p rc-relay --example relay_check -- run "$RELAY_URL" "$key"
+)
 ```
 
 ---

@@ -4,7 +4,7 @@
 
 Control a Windows, macOS, or Linux computer from an Android phone or tablet (automatically switches to Mac keymaps and shortcuts when connected to a Mac). The phone is controller-only and cannot be controlled.
 
-- Install: download the latest `remote-control.apk` (~7.4 MB) from [GitHub Releases](https://github.com/YChen0317/rcY/releases). Requires Android 10+ on 64-bit ARM (arm64).
+- Install: download the latest `remote-control.apk` from [GitHub Releases](https://github.com/YChen0317/rcY/releases). Requires Android 10+ on 64-bit ARM (arm64).
 - Update: gear icon (top right) → **Check for Updates**. The app only checks when you tap it and never shows prompts on its own. Some systems (e.g. ColorOS) show risk warnings and ask for the lock-screen password during install; that is system behavior.
 - Appearance & Language: gear icon → **Appearance & Language** supports **System / Light / Dark** themes and **System / 中文 / English** UI.
 
@@ -110,3 +110,13 @@ Tap ⌨ on the capsule or tap with three fingers to open the draggable floating 
   - **If the camera won't turn**: toggle **Game Mouse** in Control Center or press `Ctrl+Alt+Shift+G` to lock the pointer manually.
   - **Hardware `Esc` key**: tap to send `Esc` to the remote PC (open menus / cancel); **hold for 1 second** to force-release the pointer.
 - **Bluetooth / wired & virtual gamepad**: supports up to 4 Xbox 360 gamepad slots with rumble feedback (installs ViGEmBus on the Windows host on demand). Without a physical controller, tap the gamepad button on the capsule to toggle the customizable on-screen virtual gamepad, with layout/size/haptics controls and local try-out mode in Control Center.
+
+For a keyboard and mouse layout, start with an FPS or MMO preset. Customize the on-screen controls and use a share code to transfer a layout.
+
+<p align="center">
+  <img src="../images/android-gamepad.png" width="376" alt="Android On-Screen Virtual Gamepad" />
+  &nbsp;
+  <img src="../images/android-kbm.png" width="376" alt="Android Virtual KBM" />
+  <br />
+  <sub>Left: On-Screen Virtual Gamepad (Xbox 360 with rumble &amp; custom layout) · Right: Virtual KBM (FPS / MMO presets, radial menu, turbo, gyro &amp; share codes)</sub>
+</p>

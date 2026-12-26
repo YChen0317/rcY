@@ -5,8 +5,8 @@
 Control a Windows, macOS, or Linux computer from an iPhone or iPad (automatically switches to Mac keymaps and shortcuts when connected to a Mac). iOS / iPadOS is controller-only and cannot be controlled.
 
 - **Requirements**: iOS / iPadOS 16.0+ (arm64).
-- **Installation (Sideloading)**: Not on the App Store yet. Download the unsigned IPA (`remote-control-ios-unsigned`) from GitHub Actions (`ios.yml`) and sideload with Sideloadly or AltStore using your Apple ID. Enable **Developer Mode** under **Settings → Privacy & Security** and trust your developer certificate. Free Apple IDs require re-signing every 7 days.
-- **Updates**: In-app self-update is not allowed on iOS. **Check for Updates** queries `ios-v*` GitHub Releases, though `ios.yml` currently only uploads the unsigned IPA as a GitHub Actions artifact (`remote-control-ios-unsigned`) without creating a Release—download the latest IPA from GitHub Actions and re-sideload manually.
+- **Install** the unsigned IPA from [rcY Releases](https://github.com/YChen0317/rcY/releases) when available, or get the `remote-control-ios-unsigned` artifact from [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml). Sign it with your Apple ID using Sideloadly or AltStore. Enable **Developer Mode** in **Settings → Privacy & Security** and trust the developer certificate. Free Apple IDs require re-signing every seven days.
+- **Check for Updates** looks for `ios-v*` releases. Other tags and Actions builds may also contain an IPA. To update, download and sign the new package. See [builds and version numbers](../../apps/rc-ios/README.md#ci-and-ipa-versions).
 
 > [!IMPORTANT]
 > **Version Compatibility**: Major releases are **not guaranteed to stay compatible with older versions**. When updating across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** to avoid connection failures or mid-session disconnects.
