@@ -138,7 +138,17 @@ impl Peer {
     }
 
     pub(super) fn on_lan(&self) -> bool {
-        self.lan.is_some_and(|(_, t)| t.elapsed() < LAN_FORGET)
+        self.fresh_lan_addr().is_some()
+    }
+
+    pub(super) fn fresh_lan_addr(&self) -> Option<SocketAddr> {
+        self.lan.filter(|(_, seen)| seen.elapsed() < LAN_FORGET).map(|(addr, _)| addr)
+    }
+
+    // A new LAN answer can arrive while an incoming public Meet owns the
+    // card. Restart just the pending dial, without retiring that connection.
+    fn dial_outdated(&self, redial: u64, lan: Option<SocketAddr>) -> bool {
+        self.redial != redial || self.fresh_lan_addr().is_some_and(|a| Some(a) != lan)
     }
 
     fn on_lan_conn(&self) -> bool {
@@ -201,9 +211,7 @@ impl Shared {
         let pending = st.pending_enrolls.code(id);
         let mut addrs: Vec<SocketAddr> = pending.map(|c| c.addrs.clone()).unwrap_or_default();
         if let Some(p) = p {
-            if let Some((a, _)) = p.lan.filter(|_| p.on_lan()) {
-                addrs.push(a);
-            }
+            addrs.extend(p.fresh_lan_addr());
             addrs.extend(p.reached_at);
             addrs.extend(p.code_addrs.iter().copied());
         }
@@ -264,7 +272,7 @@ impl Shared {
         let peer = st.peers.get(id);
         let live = peer.and_then(|p| p.conn.as_ref())
             .filter(|c| c.close_reason().is_none()).and_then(net::direct_addr);
-        let lan = peer.and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        let lan = peer.and_then(Peer::fresh_lan_addr);
         #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
         let live = live.filter(|a| !a.ip().to_canonical().is_loopback());
         if live.is_some() || lan.is_some() {
@@ -344,6 +352,11 @@ async fn dial_saved_port(
     current().then_some(conn)
 }
 
+/// Keep the relay retry free of IPs after a handshake abort.
+fn meet_lan_fallback(lan: Option<SocketAddr>, addrs: &[SocketAddr], relays: &[RelayUrl]) -> Option<SocketAddr> {
+    lan.filter(|a| relays.is_empty() && addrs.contains(a))
+}
+
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
 /// The first try is `delay` from now, or sooner when woken.
 async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Duration) {
@@ -354,7 +367,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     let mut round = 0u32;
     let mut last_refresh = None;
     'dial: loop {
-        let (addrs, relays, lan_fallback, invite, redial) = {
+        let (addrs, relays, lan, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
                 if let Some(p) = st.peers.get_mut(&id) {
@@ -374,19 +387,10 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
             #[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
             let addrs = { let mut ips = addrs; if !is_lan_temp(&st,&id) && let Some(a)=sh.easytier.candidate(id) && !ips.contains(&a) { ips.push(a); } ips };
-            let lan_fallback = if relays.is_empty() {
-                st.peers
-                    .get(&id)
-                    .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
-                    .into_iter()
-                    .collect()
-            } else {
-                Vec::new()
-            };
             (
                 addrs,
                 relays,
-                lan_fallback,
+                st.peers.get(&id).and_then(Peer::fresh_lan_addr),
                 st.peers.get(&id).and_then(|p| Some((p.invite.clone()?, p.token?))),
                 st.peers.get(&id).map_or(0, |p| p.redial),
             )
@@ -400,13 +404,14 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         let blocked = live::NO_DIAL.lock().unwrap().contains(&sh.me);
         #[cfg(not(test))]
         let blocked = false;
+        let lan_fallback = meet_lan_fallback(lan, &addrs, &relays);
         let mut dial = std::pin::pin!(async {
             if blocked {
                 tokio::time::sleep(CONNECT_WAIT).await;
                 net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false, funnel: Default::default() }
             } else {
                 let ep = sh.ep();
-                net::connect_with_fallback(&ep, id, &addrs, &relays, &lan_fallback, meet::ALPN, CONNECT_WAIT, || None).await
+                net::connect_with_fallback(&ep, id, &addrs, &relays, lan_fallback.as_slice(), meet::ALPN, CONNECT_WAIT, || None).await
             }
         });
         let outcome = loop {
@@ -415,7 +420,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 _ = wake.notified() => {
                     // Going away: the half-open dial goes now, so the
                     // endpoint's close need not wait for it.
-                    if sh.is_stopped() || sh.st.lock().unwrap().peers.get(&id).is_some_and(|p| p.redial != redial) {
+                    if sh.is_stopped() || sh.st.lock().unwrap().peers.get(&id).is_some_and(|p| p.dial_outdated(redial, lan)) {
                         break None;
                     }
                 }
@@ -428,7 +433,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         // A changed listening port cannot be learned by retrying the old socket.
         // Healthy peers pay no query or extra wait; even repeated wakes can't
         // bypass the per-peer cooldown. Stop/forget/new-code wakes take priority.
-        if saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || !lan_fallback.is_empty(),
+        if saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || lan_fallback.is_some(),
             &outcome, last_refresh, Instant::now()) {
             let ips = sh.saved_port_targets(&id, redial);
             if !ips.is_empty() {
@@ -508,7 +513,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 sh.changed();
                 let retry = {
                     let st = sh.st.lock().unwrap();
-                    if st.peers.get(&id).is_some_and(|p| p.redial != redial) {
+                    if st.peers.get(&id).is_some_and(|p| p.dial_outdated(redial, lan)) {
                         Duration::ZERO
                     } else if round == 1 && st.peers.get(&id).is_some_and(|p| p.met == Some(Met::Code) && p.token.is_some()) {
                         Duration::from_secs(2)
@@ -526,6 +531,15 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         };
         round = 0;
         sh.track(&conn);
+        // The relay may have won the race with discovery, or a clean retry
+        // may have omitted the LAN address. Probe on the connected client.
+        if !net::has_direct_path(&conn) {
+            let fresh = sh.st.lock().unwrap().peers.get(&id)
+                .filter(|p| p.redial == redial).and_then(Peer::fresh_lan_addr);
+            if let Some(addr) = fresh {
+                sh.ep().try_direct_addr(id, addr);
+            }
+        }
         let refused = talk(&sh, id, &mut conn, &wake, redial).await;
         let gone = departed(&conn);
         let forgotten = !sh.wanted(&sh.st.lock().unwrap(), &id);
@@ -1074,6 +1088,109 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
         drop(st);
         sh.changed();
     }
+}
+
+#[test]
+fn only_a_new_lan_route_supersedes_the_pending_plan() {
+    let old = "192.168.1.7:47820".parse().unwrap();
+    let fresh = "192.168.1.7:52315".parse().unwrap();
+    let mut peer = Peer::new();
+    peer.lan = Some((fresh, Instant::now()));
+    assert!(peer.dial_outdated(0, None));
+    assert!(peer.dial_outdated(0, Some(old)));
+    assert!(!peer.dial_outdated(0, Some(fresh)));
+    let public = net::public_relays();
+    let lan = peer.fresh_lan_addr();
+    assert_eq!(meet_lan_fallback(lan, &[old, fresh], &public), None);
+    assert_eq!(meet_lan_fallback(lan, &[old, fresh], &[]), lan);
+    assert_eq!(meet_lan_fallback(lan, &[fresh], &public), None);
+    assert_eq!(meet_lan_fallback(lan, &[old], &[]), None);
+    peer.lan = Some((fresh, Instant::now() - LAN_FORGET));
+    assert!(!peer.dial_outdated(0, Some(old)));
+    assert!(peer.dial_outdated(1, Some(old)));
+}
+
+#[test]
+fn lan_discovery_keeps_a_live_meet_and_rate_limits_repeat_answers() {
+    use super::state::LanMeet;
+    let addr = "192.168.1.7:47820".parse().unwrap();
+    let moved = "192.168.1.7:52315".parse().unwrap();
+    for status in [Status::Online { path: PathKind::Public, rtt_ms: 10.0 }, Status::Unreachable] {
+        let mut p = Peer::new();
+        p.status = status;
+        p.running = true;
+        assert_eq!(p.observe_lan(addr, LanMeet::RelayOnly), (true, true));
+        assert_eq!(p.observe_lan(addr, LanMeet::RelayOnly), (true, false));
+        assert_eq!(p.observe_lan(moved, LanMeet::RelayOnly), (true, true));
+        assert_eq!(p.redial, 0);
+        assert_eq!(p.status, status);
+        assert_eq!(p.observe_lan(addr, LanMeet::Missing), (false, true));
+        assert_eq!(p.redial, 1);
+    }
+    let mut p = Peer::new();
+    p.running = true;
+    assert_eq!(p.observe_lan(addr, LanMeet::Direct), (true, false));
+    assert_eq!(p.observe_lan(moved, LanMeet::IncomingFromOtherAddr), (true, true));
+    assert_eq!(p.observe_lan(moved, LanMeet::IncomingFromOtherAddr), (false, false));
+    assert_eq!(p.redial, 0);
+}
+
+#[tokio::test]
+async fn fresh_lan_answer_interrupts_a_stale_meet_dial() -> Result<()> {
+    let dir = super::handoff_tests::temp_dir("lan-wake");
+    let start = |name: &str| {
+        let mut opts = test_options();
+        let path = dir.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        opts.key = path.join("device.key");
+        opts.lan = false;
+        #[cfg(win_mac_desktop)]
+        { opts.manage_vdisplays = false; }
+        Node::start(opts)
+    };
+    let (client, host) = tokio::try_join!(start("client"), start("host"))?;
+    let id = host.sh.me;
+    host.sh.st.lock().unwrap().store.add(client.sh.me);
+    let stale = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let fresh = SocketAddr::from(([127, 0, 0, 1], rc_net::discovery::iroh_v4_port(&host.sh.ep())));
+    {
+        let mut st = client.sh.st.lock().unwrap();
+        st.store.add(id).addrs.push(stale.local_addr()?);
+        client.sh.ensure(&mut st, id);
+    }
+    // Wait for a real Initial at the stale port. Model discovery while an
+    // incoming public Meet shows the card: wake, same dial generation.
+    let mut buf = [0; 2048];
+    tokio::time::timeout(Duration::from_secs(3), stale.recv_from(&mut buf)).await??;
+    {
+        let mut st = client.sh.st.lock().unwrap();
+        let p = st.peers.get_mut(&id).unwrap();
+        p.status = Status::Online { path: PathKind::Public, rtt_ms: 0.0 };
+        let (_, kick) = p.observe_lan(fresh, super::state::LanMeet::RelayOnly);
+        assert!(kick);
+        client.sh.ensure(&mut st, id);
+    }
+    let mut changes = client.sh.generation.subscribe();
+    let connected = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let st = client.sh.st.lock().unwrap();
+                let p = &st.peers[&id];
+                if matches!(p.status, Status::Online { path: PathKind::Direct, .. })
+                    && p.conn.as_ref().is_some_and(|c| c.remote_id() == id && net::direct_addr(c) == Some(fresh))
+                {
+                    break;
+                }
+            }
+            changes.changed().await.unwrap();
+        }
+    }).await;
+    client.stop().await;
+    host.stop().await;
+    std::fs::remove_dir_all(dir)?;
+    connected.context("LAN discovery left the old Meet dial waiting for CONNECT_WAIT")?;
+    Ok(())
 }
 
 #[tokio::test]

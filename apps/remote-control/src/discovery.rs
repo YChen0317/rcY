@@ -15,6 +15,11 @@ use std::{
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointId};
+#[cfg(not(windows))]
+use netdev as lan_netdev;
+#[cfg(windows)]
+use netdev_snapshot as lan_netdev;
+use lan_netdev::interface::types::InterfaceType;
 use rc_net::discovery as proto_disc;
 use rc_proto::proto;
 
@@ -182,8 +187,7 @@ pub(crate) fn is_overlay_or_tun_with_tunnel(label: &str, is_tunnel_type: bool) -
     virtual_lan_brand(&lower).is_some() || is_tun_adapter_with_tunnel(&lower, is_tunnel_type)
 }
 
-pub(crate) fn is_overlay_or_tun_adapter(label: &str, if_type: netdev::interface::types::InterfaceType) -> bool {
-    use netdev::interface::types::InterfaceType;
+pub(crate) fn is_overlay_or_tun_adapter(label: &str, if_type: InterfaceType) -> bool {
     is_overlay_or_tun_with_tunnel(
         label,
         matches!(if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual),
@@ -194,11 +198,20 @@ pub(crate) fn format_interface_label(name: &str, friendly: Option<&str>, desc: O
     format!("{name} {} {}", friendly.unwrap_or(""), desc.unwrap_or(""))
 }
 
-pub(crate) fn interface_label(i: &netdev::Interface) -> String {
+/// Discovery and connection codes need gateway addresses for ranking, not
+/// gateway MACs. On Windows a full enumeration waits for SendARP per gateway.
+pub(crate) fn lan_interfaces() -> Vec<lan_netdev::Interface> {
+    #[cfg(windows)]
+    return lan_netdev::neighbor_snapshot(None);
+    #[cfg(not(windows))]
+    lan_netdev::get_interfaces()
+}
+
+pub(crate) fn interface_label(i: &lan_netdev::Interface) -> String {
     format_interface_label(&i.name, i.friendly_name.as_deref(), i.description.as_deref())
 }
 
-pub(crate) fn interface_rank(label: &str, if_type: netdev::interface::types::InterfaceType, has_gateway: bool) -> u8 {
+pub(crate) fn interface_rank(label: &str, if_type: InterfaceType, has_gateway: bool) -> u8 {
     if is_virtual_adapter_label(label) || is_overlay_or_tun_adapter(label, if_type) {
         2
     } else if has_gateway {
@@ -231,7 +244,6 @@ pub(crate) fn usable_ipv4(addr: Ipv4Addr) -> bool {
     #[cfg(test)]
     #[test]
     fn physical_adapters_outrank_virtual_lan_and_tun_even_with_gateway() {
-        use netdev::interface::types::InterfaceType;
         assert_eq!(interface_rank("eth0 Ethernet", InterfaceType::Ethernet, true), 0);
         assert_eq!(interface_rank("eth1 Direct Link", InterfaceType::Ethernet, false), 1);
         assert_eq!(interface_rank("ZeroTier One [abcd]", InterfaceType::Ethernet, true), 2);
@@ -245,7 +257,7 @@ pub(crate) fn usable_ipv4(addr: Ipv4Addr) -> bool {
 /// `0` = physical with default gateway, `1` = other non-virtual, `2` = virtual/VM.
 fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
     let mut v = Vec::new();
-    for i in netdev::get_interfaces() {
+    for i in lan_interfaces() {
         if !i.is_up() || i.is_loopback() {
             continue;
         }

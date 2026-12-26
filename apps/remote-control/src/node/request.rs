@@ -377,14 +377,17 @@ impl Node {
             "dial-live-lan" => {
                 notify = false;
                 id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
-                    let candidate = {
+                    let (direct, discovered) = {
                         let st = self.sh.st.lock().unwrap();
-                        st.peers
-                            .get(&i)
-                            .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                        let peer = st.peers.get(&i);
+                        let direct = peer.and_then(|p| p.conn.as_ref())
+                            .filter(|c| c.remote_id() == i && c.close_reason().is_none())
+                            .and_then(net::direct_addr);
+                        (direct, peer.and_then(Peer::fresh_lan_addr))
                     };
-                    candidate
-                        .filter(|a| rc_net::select::is_physical_on_link(*a))
+                    // After a restart the old Meet can outlive its UDP port.
+                    discovered.into_iter().chain(direct)
+                        .find(|a| rc_net::select::is_physical_on_link(*a))
                         .map(|a| a.to_string())
                         .unwrap_or_default()
                 })

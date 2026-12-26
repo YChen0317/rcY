@@ -780,14 +780,17 @@ impl Route {
     }
 }
 
-const MAX_LIVE_WAN_PROBES: usize = 6;
+const MAX_LIVE_PROBES: usize = 6;
 
 // Only the dedicated local IPC reply is eligible, never the old dial plan or device name.
-fn new_live_wan<'a>(reply: &str, seen: &'a mut Vec<SocketAddr>) -> &'a [SocketAddr] {
+fn new_live_probes<'a>(lan: Option<SocketAddr>, reply: &str, seen: &'a mut Vec<SocketAddr>) -> &'a [SocketAddr] {
     let first = seen.len();
+    if let Some(addr) = lan && seen.len() < MAX_LIVE_PROBES && !seen.contains(&addr) {
+        seen.push(addr);
+    }
     if let Some(csv) = reply.strip_prefix("ok\t").filter(|s| !s.contains('\t')) {
-        for addr in csv.trim().split(',').take(MAX_LIVE_WAN_PROBES).filter_map(|s| s.parse::<SocketAddr>().ok()) {
-            if seen.len() == MAX_LIVE_WAN_PROBES {
+        for addr in csv.trim().split(',').take(MAX_LIVE_PROBES).filter_map(|s| s.parse::<SocketAddr>().ok()) {
+            if seen.len() == MAX_LIVE_PROBES {
                 break;
             }
             if addr.port() != 0 && !seen.contains(&addr) {
@@ -799,7 +802,7 @@ fn new_live_wan<'a>(reply: &str, seen: &'a mut Vec<SocketAddr>) -> &'a [SocketAd
 }
 
 /// Per control stream: idle until the host reports public-only, then at most
-/// four local lookups and six distinct probes, all on this viewer's own endpoint.
+/// four lookup rounds and six distinct probes on this viewer's own endpoint.
 pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut paused: tokio::sync::watch::Receiver<(bool, u64)>) {
     let id = conn.remote_id();
     let mut next_lookup = tokio::time::Instant::now();
@@ -830,14 +833,21 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
                     return;
                 }
                 next_lookup = tokio::time::Instant::now() + Duration::from_secs(1);
-                let Some(reply) = local_node_reply(format!("dial-live-wan\t{id}")).await else { continue };
+                // The regular LAN watcher polls every 10 s, as long as the
+                // host's entire public-only grace period. Check during it too.
+                let (lan, wan) = tokio::join!(
+                    local_node_reply(format!("dial-live-lan\t{id}")),
+                    local_node_reply(format!("dial-live-wan\t{id}")),
+                );
                 if conn.close_reason().is_some() || net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
                     continue;
                 }
-                for &addr in new_live_wan(&reply, &mut seen) {
+                let lan = lan.as_deref().and_then(parse_live_lan)
+                    .filter(|a| rc_net::select::is_physical_on_link(*a));
+                for &addr in new_live_probes(lan, wan.as_deref().unwrap_or_default(), &mut seen) {
                     ep.try_direct_addr(id, addr);
                 }
-                if seen.len() >= MAX_LIVE_WAN_PROBES {
+                if seen.len() >= MAX_LIVE_PROBES {
                     break;
                 }
             }
@@ -922,15 +932,26 @@ mod tests {
     fn public_pause_only_probes_new_live_wan_candidates_within_budget() {
         let mut seen = Vec::new();
         for raw in ["err\tunknown command", "ok\t", "ok\tbad", "ok\t8.8.8.8:0", "ok\t8.8.8.8:1,8.8.8.8:2\tvia\town\t1\tname"] {
-            assert!(new_live_wan(raw, &mut seen).is_empty());
+            assert!(new_live_probes(None, raw, &mut seen).is_empty());
         }
         let a: SocketAddr = "8.8.8.8:1".parse().unwrap();
         let b: SocketAddr = "9.9.9.9:2".parse().unwrap();
-        assert_eq!(new_live_wan("ok\t8.8.8.8:1,8.8.8.8:1", &mut seen), &[a]);
-        assert_eq!(new_live_wan("ok\t8.8.8.8:1,9.9.9.9:2", &mut seen), &[b]);
-        assert!(new_live_wan("ok\t8.8.8.8:1", &mut seen).is_empty());
-        assert_eq!(new_live_wan("ok\t8.8.8.8:3,8.8.8.8:4,8.8.8.8:5,8.8.8.8:6,8.8.8.8:7", &mut seen).len(), 4);
-        assert!(new_live_wan("ok\t8.8.8.8:8", &mut seen).is_empty());
+        assert_eq!(new_live_probes(None, "ok\t8.8.8.8:1,8.8.8.8:1", &mut seen), &[a]);
+        assert_eq!(new_live_probes(None, "ok\t8.8.8.8:1,9.9.9.9:2", &mut seen), &[b]);
+        assert!(new_live_probes(None, "ok\t8.8.8.8:1", &mut seen).is_empty());
+        assert_eq!(new_live_probes(None, "ok\t8.8.8.8:3,8.8.8.8:4,8.8.8.8:5,8.8.8.8:6,8.8.8.8:7", &mut seen).len(), 4);
+        assert!(new_live_probes(None, "ok\t8.8.8.8:8", &mut seen).is_empty());
+    }
+
+    #[test]
+    fn public_pause_picks_up_a_late_lan_answer_within_the_same_probe_budget() {
+        let mut seen = Vec::new();
+        let wan = "ok\t8.8.8.8:1,8.8.8.8:2,8.8.8.8:3,8.8.8.8:4,8.8.8.8:5";
+        assert_eq!(new_live_probes(None, wan, &mut seen).len(), 5);
+        let lan = parse_live_lan("ok\t192.168.1.25:47820").unwrap();
+        assert_eq!(new_live_probes(Some(lan), "ok\t8.8.8.8:6", &mut seen), &[lan]);
+        assert!(new_live_probes(Some(lan), wan, &mut seen).is_empty());
+        assert_eq!(seen.len(), MAX_LIVE_PROBES);
     }
 
     fn cli_link(flags: &[&str]) -> Link {
