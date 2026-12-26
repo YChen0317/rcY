@@ -82,7 +82,8 @@ pub(super) struct Bridge {
 
 impl Bridge {
     pub(super) fn channel() -> (Self, mpsc::Receiver<oneshot::Sender<Reply>>, watch::Sender<()>) {
-        let (requests, rx) = mpsc::sync_channel(1);
+        // The remote pane and one transfer can request a proxy concurrently.
+        let (requests, rx) = mpsc::sync_channel(2);
         let (guard, alive) = watch::channel(());
         (Self { requests, alive }, rx, guard)
     }
@@ -164,6 +165,20 @@ mod tests {
         )?;
         assert_eq!(String::from_utf8(replies)?, "{\"Ok\":\"local grant\"}\n{\"Ok\":\"\"}\n");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn navigation_and_transfer_can_request_separate_grants_together() {
+        let (bridge, requests, _guard) = Bridge::channel();
+        let mut first = std::pin::pin!(bridge.proxy());
+        let mut second = std::pin::pin!(bridge.proxy());
+        let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut ctx).is_pending());
+        assert!(second.as_mut().poll(&mut ctx).is_pending());
+        requests.try_recv().unwrap().send(Ok("one".into())).unwrap();
+        requests.try_recv().unwrap().send(Ok("two".into())).unwrap();
+        assert_eq!(first.await.unwrap(), "one");
+        assert_eq!(second.await.unwrap(), "two");
     }
 
     #[tokio::test]

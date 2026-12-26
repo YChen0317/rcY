@@ -909,45 +909,6 @@ mod remote {
         child(dir, &saved)
     }
 
-    /// Re-list the actual directory, including server-side collision renames
-    /// and completed entries of a partially successful batch.
-    pub(super) async fn upload_batch(
-        proxy: &str,
-        peer: EndpointId,
-        dir: &str,
-        paths: &[PathBuf],
-        progress: &Progress,
-    ) -> (String, Result<Listing>) {
-        let mut saved = Vec::new();
-        let message = 'upload: {
-            let mut total = 0u64;
-            for path in paths {
-                match tree_size(path) {
-                    Ok(size) => total = total.saturating_add(size),
-                    Err(e) => break 'upload format!("{} · {e:#}", path.display()),
-                }
-                tokio::task::yield_now().await;
-            }
-            progress.plan(total);
-            for path in paths {
-                match upload_progress(proxy, peer, dir, path, false, progress).await {
-                    Ok(name) => saved.push(name),
-                    Err(e) => {
-                        break 'upload format!(
-                            "{} · {e:#} · {} {}",
-                            path.display(),
-                            tr("已上传", "Uploaded"),
-                            saved.len()
-                        );
-                    }
-                }
-            }
-            format!("{} {}", tr("已上传至", "Uploaded to"), saved.join(", "))
-        };
-        (message, query(proxy, peer, dir).await)
-    }
-
-    #[cfg(win_mac_desktop)]
     pub(super) async fn mkdir(proxy: &str, peer: EndpointId, dir: &str, name: &str) -> Result<String> {
         let target = child(dir, name)?;
         // An empty tree uses the existing exclusive folder publication.
@@ -968,17 +929,6 @@ mod remote {
         child(dir, &saved)
     }
 
-    #[cfg(test)]
-    pub(super) async fn download(
-        proxy: &str,
-        peer: EndpointId,
-        dir: &str,
-        name: &str,
-        local: &Path,
-    ) -> Result<PathBuf> {
-        download_progress(proxy, peer, dir, name, local, false, &Progress::default()).await
-    }
-
     pub(super) async fn download_progress(
         proxy: &str,
         peer: EndpointId,
@@ -994,31 +944,62 @@ mod remote {
     }
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, test))]
 pub(crate) enum Action {
     List(String),
     Page(Option<Cursor>, String),
-    Download(Vec<Entry>),
+    Download(Entry, PathBuf),
     Change(Request),
-    Upload(Vec<PathBuf>),
+    Upload(PathBuf),
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, test))]
 pub(crate) enum Response {
     List(String, Listing),
     Page(Listing, Option<String>),
-    Message(String),
-    Uploaded(String, Result<Listing>),
+    Transferred(String),
+    Changed(String, Result<Listing>),
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, test))]
 impl Action {
+    // The local pane uses native absolute paths. Treat the selected directory
+    // as the root of each scan to reuse the bounded, no-follow listing code
+    // without admitting native paths in the remote protocol.
+    pub(crate) fn run_local(self, dir: String, key: &Path) -> Result<Response> {
+        let current = Path::new(&dir);
+        match self {
+            Action::List(path) => {
+                let folder = if dir.is_empty() && path.is_empty() {
+                    let settings = crate::store::Settings::load_read_only(&crate::store::settings_path(key))?;
+                    platform::default_dir(&crate::term_proc::home(false)?, settings.file_save_dir.as_deref(), true)?
+                } else if cfg!(windows) || path.starts_with('~') {
+                    resolve(&crate::term_proc::home(false)?, &address(&path)?)?
+                } else {
+                    PathBuf::from(path)
+                };
+                let path = folder.to_str().context("non-Unicode directory")?;
+                Ok(Response::List(path.to_owned(), list(&folder, "~")?))
+            }
+            Action::Page(after, filter) => {
+                let search = after.is_none();
+                let listing = page(current, "~", after, &filter)?;
+                Ok(Response::Page(listing, search.then_some(filter)))
+            }
+            Action::Change(Request::Mkdir(name)) => {
+                let message = format!("{} {name}", tr("已创建", "Created"));
+                browse(current, "~", Some(Request::Mkdir(name)))?;
+                Ok(Response::Changed(message, list(current, "~")))
+            }
+            _ => bail!("unsupported local operation"),
+        }
+    }
+
     pub(crate) async fn run(
         self,
         proxy: &str,
         peer: iroh::EndpointId,
         dir: String,
-        key: PathBuf,
         extended: bool,
         updates: std::sync::Arc<Progress>,
     ) -> Result<Response> {
@@ -1053,39 +1034,22 @@ impl Action {
                     Ok(Response::Page(page, Some(filter)))
                 }
             }
-            Action::Download(items) => {
-                let settings = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))?;
-                let local =
-                    platform::default_dir(&crate::term_proc::home(false)?, settings.file_save_dir.as_deref(), true)?;
-                if extended || !items.iter().any(|e| e.directory) {
-                    let mut total = 0u64;
-                    for entry in &items {
-                        let size = if entry.directory {
-                            let data = remote::request(proxy, peer, &dir, Request::Size(entry.name.clone())).await?;
-                            u64::from_be_bytes(data.as_slice().try_into()?)
-                        } else {
-                            entry.size
-                        };
-                        total = total.saturating_add(size);
-                    }
-                    updates.plan(total);
+            Action::Download(entry, local) => {
+                if !entry.directory {
+                    updates.plan(entry.size);
+                } else if extended {
+                    let data = remote::request(proxy, peer, &dir, Request::Size(entry.name.clone())).await?;
+                    updates.plan(u64::from_be_bytes(data.as_slice().try_into()?));
                 }
-                let mut saved = Vec::new();
-                for entry in &items {
-                    let dest =
-                        remote::download_progress(proxy, peer, &dir, &entry.name, &local, entry.directory, &updates)
-                            .await?;
-                    saved.push(dest.display().to_string());
-                }
-                Ok(Response::Message(format!(
-                    "{} {}",
-                    tr("已下载至", "Downloaded to"),
-                    saved.join(", ")
-                )))
+                let dest = remote::download_progress(proxy, peer, &dir, &entry.name, &local, entry.directory, &updates)
+                    .await?;
+                Ok(Response::Transferred(dest.display().to_string()))
             }
-            Action::Upload(paths) => {
-                let (message, list) = remote::upload_batch(proxy, peer, &dir, &paths, &updates).await;
-                Ok(Response::Uploaded(message, list))
+            Action::Upload(path) => {
+                updates.plan(tree_size(&path)?);
+                tokio::task::yield_now().await;
+                let dest = remote::upload_progress(proxy, peer, &dir, &path, false, &updates).await?;
+                Ok(Response::Transferred(dest))
             }
             Action::Change(change) => {
                 let message = match &change {
@@ -1108,7 +1072,7 @@ impl Action {
                 } else {
                     bail!("{}", tr("对端版本不支持", "Peer version unsupported"));
                 }
-                Ok(Response::Uploaded(message, remote::query(proxy, peer, &dir).await))
+                Ok(Response::Changed(message, remote::query(proxy, peer, &dir).await))
             }
         }
     }
@@ -1189,8 +1153,61 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn local_pane_starts_in_save_folder_and_pages_the_selected_folder() -> Result<()> {
+        let profile = Temp::new()?;
+        let key = profile.0.join("device.key");
+        let initial = profile.0.join("inbox");
+        std::fs::create_dir(&initial)?;
+        std::fs::write(
+            crate::store::settings_path(&key),
+            format!("file_save_dir={}\n", initial.display()),
+        )?;
+        let Response::List(dir, listing) = Action::List(String::new()).run_local(String::new(), &key)? else {
+            panic!("missing initial listing");
+        };
+        assert_eq!(Path::new(&dir), initial);
+        assert!(listing.entries.is_empty());
+        assert!(Action::List(String::new()).run_local(dir.clone(), &key).is_err());
+        let mkdir = |name: &str| Action::Change(Request::Mkdir(name.into())).run_local(dir.clone(), &key);
+        let Response::Changed(notice, refreshed) = mkdir("文档")? else {
+            panic!("missing refresh");
+        };
+        assert!(notice.contains("文档"));
+        assert_eq!(refreshed?.entries[0].name, "文档");
+        for invalid in ["文档", "../escape", "a/b", "CON"] {
+            assert!(mkdir(invalid).is_err());
+        }
+        assert!(!profile.0.join("escape").exists());
+        assert!(
+            Action::Change(Request::Delete("文档".into()))
+                .run_local(dir.clone(), &key)
+                .is_err()
+        );
+        let nested = initial.join("文档");
+        for i in 0..=LIMIT {
+            std::fs::write(nested.join(format!("{i}.txt")), "test")?;
+        }
+        let Response::List(dir, first) = Action::List(nested.display().to_string()).run_local(dir, &key)? else {
+            panic!("missing nested listing");
+        };
+        assert_eq!(Path::new(&dir), nested);
+        assert_eq!(first.entries.len(), LIMIT);
+        let Response::Page(last, None) = Action::Page(first.next, String::new()).run_local(dir.clone(), &key)? else {
+            panic!("expected continuation");
+        };
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].name, "512.txt");
+        let Response::Page(found, Some(filter)) = Action::Page(None, "512.TXT".into()).run_local(dir, &key)? else {
+            panic!("expected search");
+        };
+        assert_eq!(filter, "512.TXT");
+        assert_eq!(found.entries, last.entries);
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn loopback_upload_refreshes_listing_with_exclusive_name_after_exact_ready() -> Result<()> {
+    async fn loopback_transfers_report_both_exclusive_destinations_after_exact_ready() -> Result<()> {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let token = [9; 32];
@@ -1202,6 +1219,7 @@ mod tests {
         let path = source.0.join("file.txt");
         std::fs::write(&path, b"upload")?;
         std::fs::write(host.0.join("file.txt"), b"keep")?;
+        std::fs::write(downloads.0.join("file (1).txt"), b"original")?;
         let server = async {
             for (what, ready) in [
                 (What::Put, protocol::READY_V2),
@@ -1240,17 +1258,33 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let client = async {
+            use std::sync::{Arc, atomic::Ordering::Relaxed};
             assert!(remote::upload(&proxy, peer, "~", &path).await.is_err());
-            let progress = Progress::default();
-            let (notice, listing) = remote::upload_batch(&proxy, peer, "~", &[path], &progress).await;
-            assert!(notice.contains("~/file (1).txt"));
-            assert_eq!(progress.bytes.load(std::sync::atomic::Ordering::Relaxed), 6);
-            assert_eq!(progress.total.load(std::sync::atomic::Ordering::Relaxed), 6);
-            let list = listing?;
+            let upload = Arc::new(Progress::default());
+            let Response::Transferred(saved) = Action::Upload(path)
+                .run(&proxy, peer, "~".into(), true, upload.clone())
+                .await?
+            else {
+                panic!("missing upload destination");
+            };
+            assert_eq!(saved, "~/file (1).txt");
+            assert_eq!(upload.bytes.load(Relaxed), 6);
+            assert_eq!(upload.total.load(Relaxed), 6);
+            let list = remote::query(&proxy, peer, "~").await?;
             assert_eq!(list.entries.len(), 2);
-            assert!(list.entries.iter().any(|e| e.name == "file (1).txt"));
-            let dest = remote::download(&proxy, peer, "~", "file (1).txt", &downloads.0).await?;
+            let entry = list.entries.into_iter().find(|e| e.name == "file (1).txt").unwrap();
+            let download = Arc::new(Progress::default());
+            let Response::Transferred(dest) = Action::Download(entry, downloads.0.clone())
+                .run(&proxy, peer, "~".into(), true, download.clone())
+                .await?
+            else {
+                panic!("missing download destination");
+            };
+            assert_eq!(download.bytes.load(Relaxed), 6);
+            assert_eq!(download.total.load(Relaxed), 6);
+            assert_eq!(Path::new(&dest), downloads.0.join("file (1) (1).txt"));
             assert_eq!(std::fs::read(dest)?, b"upload");
+            assert_eq!(std::fs::read(downloads.0.join("file (1).txt"))?, b"original");
             assert_eq!(std::fs::read(host.0.join("file.txt"))?, b"keep");
             Ok::<_, anyhow::Error>(())
         };
@@ -1518,6 +1552,8 @@ mod tests {
         std::os::unix::fs::symlink(&outside.0, root.0.join("Desktop"))?;
         assert!(list(&root.0, "~")?.entries.is_empty());
         assert!(list(&root.0, "~/Desktop").is_err());
+        let linked = root.0.join("Desktop").display().to_string();
+        assert!(Action::List(linked).run_local(String::new(), &root.0).is_err());
         assert!(browse(&root.0, "~", Some(Request::Delete("Desktop".into()))).is_err());
         assert!(
             browse(
