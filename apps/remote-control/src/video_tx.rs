@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, VarInt};
 use rc_stream::{
     fec::{FrameEncoder, ShardLayout},
     ledger::{ByteLedger, DeliverySample, PathSignal, RtxOnce, VideoGrant},
@@ -204,6 +204,12 @@ impl SentEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CleanAck {
+    Assembled { frame: u32, rtt: Duration },
+    DecodedKey { frame: u32 },
+}
+
 struct State {
     ledger: ByteLedger,
     max_bps: u64,
@@ -211,9 +217,9 @@ struct State {
     path_epoch: u64,
     pending_grant: Option<VideoGrant>,
     in_flight: HashMap<u32, (Instant, u64)>,
-    /// Only the most recently submitted datagram frame can demonstrate
-    /// that a burst finished before the next capture slot.
-    latest_clean_rtt: Option<Duration>,
+    clean_ack: Option<CleanAck>,
+    /// Largest single frame while the ledger is repaying a burst. Never additive.
+    burst_bytes: u64,
     frame: u32,
     sent_shard_bytes: u64,
     offered_frames: u64,
@@ -288,12 +294,29 @@ impl State {
         self.ledger.set_path(epoch, capped, now);
     }
 
+    fn start_datagram(&mut self, now: Instant, bytes: usize) -> u32 {
+        let f = self.frame;
+        self.frame = self.frame.wrapping_add(1);
+        if self.last_tx_at.is_none_or(|t| now.saturating_duration_since(t) > PLAYOUT_BUDGET) {
+            self.clean_ack = None;
+        }
+        self.last_tx_at = Some(now);
+        // Register before the first send: a loopback or LAN ACK can race the
+        // final send_datagram returning to the capture thread.
+        self.in_flight.insert(f, (now, bytes as u64));
+        f
+    }
+
     fn on_ack(&mut self, ack: Ack, now: Instant) {
-        if let Some((sent_at, _)) = self.in_flight.remove(&ack.frame) && !ack.resent {
+        if let Some((sent_at, bytes)) = self.in_flight.remove(&ack.frame) && !ack.resent {
             let rtt = now.saturating_duration_since(sent_at);
             self.sec.frame_rtt.push(rtt.as_secs_f64() * 1000.0);
-            if ack.frame == self.frame.wrapping_sub(1) && !ack.recovered {
-                self.latest_clean_rtt = Some(rtt);
+            let latest = self.frame.wrapping_sub(1);
+            if !ack.recovered && (ack.frame == latest
+                || (ack.frame == latest.wrapping_sub(1) && self.in_flight.contains_key(&latest)))
+            {
+                self.clean_ack = Some(CleanAck::Assembled { frame: ack.frame, rtt });
+                self.burst_bytes = self.burst_bytes.max(bytes);
             }
         }
         let mut mask = ack.prev_mask;
@@ -304,19 +327,83 @@ impl State {
         }
     }
 
-    fn grant_window(&self, now: Instant, interval: Duration, queued: usize) -> Duration {
-        // Planning precedes encoding, but debt starts at submission. A large
-        // delta followed by a small one can cost a whole slot even when the
-        // receiver has already assembled the previous frame. Allow up to one
-        // extra interval of debt only on a clean, fully drained path. The
-        // ledger still charges every byte at the same rate and playout cap.
-        let drained = queued == 0 && self.in_flight.is_empty()
-            && self.latest_clean_rtt.is_some_and(|rtt| rtt <= interval)
-            && self.pressure_until.is_none_or(|until| now > until)
-            && self.ledger.signal(now) == PathSignal::NoEvidence;
-        let window = if drained { interval * 2 } else { interval };
+    fn normal_window(&self, now: Instant, interval: Duration) -> Duration {
         let elapsed = self.last_tx_at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-        elapsed.max(window).min(PLAYOUT_BUDGET.max(interval))
+        elapsed.max(interval).min(PLAYOUT_BUDGET.max(interval))
+    }
+
+    fn grant_window(&self, now: Instant, interval: Duration, queued: usize) -> Duration {
+        let normal = self.normal_window(now, interval);
+        let frame = match self.clean_ack {
+            Some(CleanAck::Assembled { frame, rtt }) if rtt <= interval => frame,
+            Some(CleanAck::DecodedKey { frame }) => frame,
+            _ => return normal,
+        };
+        if queued != 0 || self.pressure_until.is_some_and(|until| now <= until)
+            || self.ledger.signal(now) != PathSignal::NoEvidence
+        {
+            return normal;
+        }
+
+        // An ACK can arrive during the next encode. Allow one frame in flight
+        // for at most a slot, with direct confirmation of its predecessor.
+        let latest = self.frame.wrapping_sub(1);
+        let wire_time = |bytes: u64| Duration::from_secs_f64(bytes as f64 * 8.0 / self.last_bw_bps as f64);
+        let pending = if frame == latest && self.in_flight.is_empty() {
+            Duration::ZERO
+        } else if frame == latest.wrapping_sub(1) && self.in_flight.len() == 1
+            && let Some(&(sent, bytes)) = self.in_flight.get(&latest)
+            && now.saturating_duration_since(sent) <= interval
+        {
+            wire_time(bytes)
+        } else {
+            return normal;
+        };
+        // Unconfirmed traffic stays within playout. A single frame already at
+        // the viewer can be larger, e.g. an IDR followed by many tiny deltas.
+        let window = (interval * 2).max(pending).min(PLAYOUT_BUDGET);
+        normal.max(window).max(wire_time(self.burst_bytes))
+    }
+
+    fn frame_grant(&mut self, now: Instant, interval: Duration, queued: usize) -> Option<VideoGrant> {
+        // Retire the burst as soon as one ordinary slot covers the debt.
+        // The ledger still charges every byte and never banks idle time.
+        let normal = self.normal_window(now, interval);
+        if let Some(grant) = self.ledger.frame_grant(now, normal, 0, 0, MIN_PAYLOAD_BYTES) {
+            self.burst_bytes = 0;
+            return Some(grant);
+        }
+        let window = self.grant_window(now, interval, queued);
+        if window <= normal { return None; }
+        self.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES)
+    }
+
+    fn retry_recovery(&mut self, key: (u32, u32), stop_after_finish: Option<VarInt>) -> bool {
+        // The viewer uses read_exact and can drop its stream before consuming
+        // FIN. Its STOP_SENDING(0) can beat KeyReady. Keep the same
+        // frame pending: only KeyReady opens the gate, and a truncated body
+        // makes the viewer request a new epoch.
+        if self.recovery_sent != Some(key) || stop_after_finish == Some(0u32.into()) {
+            return false;
+        }
+        self.recovery_sent = None;
+        self.recovery_abort = None;
+        true
+    }
+
+    fn on_key_ready(&mut self, epoch: u32, frame: u32, now: Instant) {
+        if self.recovery_sent != Some((epoch, frame)) { return; }
+        self.recovery_acked_epoch = epoch;
+        self.recovery_sent = None;
+        self.recovery_abort = None;
+        // The decoded IDR supersedes every older datagram. Their ACKs may
+        // never arrive after a loss, but their bytes stay on the ledger.
+        self.in_flight.clear();
+        // KeyReady includes decoding. Accept it within playout even if that
+        // took more than one slot. A path switch clears the charged burst.
+        if self.burst_bytes > 0 && self.last_tx_at.is_some_and(|t| now.saturating_duration_since(t) <= PLAYOUT_BUDGET) {
+            self.clean_ack = Some(CleanAck::DecodedKey { frame });
+        }
     }
 }
 
@@ -363,7 +450,8 @@ impl VideoTx {
                 path_epoch: 0,
                 pending_grant: None,
                 in_flight: HashMap::new(),
-                latest_clean_rtt: None,
+                clean_ack: None,
+                burst_bytes: 0,
                 frame: 0,
                 sent_shard_bytes: 0,
                 offered_frames: 0,
@@ -437,12 +525,7 @@ impl VideoTx {
 
     /// Viewer decoded the recovery keyframe; dependent P-frames may resume.
     pub fn on_key_ready(&self, epoch: u32, frame: u32) {
-        let mut s = self.st.lock().unwrap();
-        s.recovery_acked_epoch = s.recovery_acked_epoch.max(epoch);
-        if s.recovery_sent.is_some_and(|(e, f)| e == epoch && f == frame) || s.recovery_acked_epoch >= s.recovery_epoch {
-            s.recovery_sent = None;
-            s.recovery_abort = None;
-        }
+        self.st.lock().unwrap().on_key_ready(epoch, frame, Instant::now());
     }
 
     /// Viewer nominated a new path epoch: reset Layer 3 observation window and old-epoch debt.
@@ -456,7 +539,8 @@ impl VideoTx {
         s.path_epoch = epoch;
         s.pending_grant = None;
         s.in_flight.clear();
-        s.latest_clean_rtt = None;
+        s.clean_ack = None;
+        s.burst_bytes = 0;
         s.sent_shard_bytes = 0;
         s.offered_frames = 0;
         s.tick_queued_max = 0;
@@ -516,8 +600,7 @@ impl VideoTx {
         }
 
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let window = s.grant_window(now, interval, queued);
-        if let Some(grant) = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES) {
+        if let Some(grant) = s.frame_grant(now, interval, queued) {
             // Gate frames against real QUIC datagram backlog BEFORE encoding:
             // skipping before encode preserves the encoder reference chain with zero keyframes,
             // and capping datagram keyframes keeps the shared QUIC send buffer from starving control Msg::Pong.
@@ -570,14 +653,20 @@ impl VideoTx {
         let recovery_target = {
             let mut s = self.st.lock().unwrap();
             if is_key && s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
+                // A rejected header leaves the viewer without an epoch to restart.
+                if body.is_empty() || payload_len > rc_viewer::video_rx::MAX_KEYFRAME_BYTES as usize {
+                    self.want_key.store(true, Ordering::Release);
+                    return SubmitOutcome::Rejected;
+                }
                 let f = s.frame;
                 s.frame = s.frame.wrapping_add(1);
-                s.latest_clean_rtt = None;
+                s.clean_ack = None;
                 let epoch = s.recovery_epoch;
                 let path_epoch = s.path_epoch;
                 s.recovery_sent = Some((epoch, f));
                 s.last_tx_at = Some(now);
                 let wire_bytes = 1 + KeyframeStreamHeader::SIZE + payload_len;
+                s.burst_bytes = wire_bytes as u64;
                 s.ledger.charge_sent(path_epoch, now, wire_bytes);
                 s.sec.sent += 1;
                 s.sec.bytes += payload_len as u64;
@@ -606,7 +695,7 @@ impl VideoTx {
             let st = self.st.clone();
             let want_key = self.want_key.clone();
             let handle = self.rt.spawn(async move {
-                let mut ok = false;
+                let mut stop_after_finish = None;
                 if output.permits(generation)
                     && let Ok(mut send) = conn.open_uni().await
                 {
@@ -614,18 +703,17 @@ impl VideoTx {
                     if output.permits(generation)
                         && send.write_all(&payload).await.is_ok()
                         && send.finish().is_ok()
-                        && matches!(send.stopped().await, Ok(None))
                     {
-                        ok = true;
+                        match send.stopped().await {
+                            Ok(None) => return,
+                            Ok(reason) => stop_after_finish = reason,
+                            Err(_) => {}
+                        }
                     }
                 }
-                if !ok {
-                    let mut s = st.lock().unwrap();
-                    if s.recovery_sent == Some((epoch, f)) {
-                        s.recovery_sent = None;
-                        s.recovery_abort = None;
-                        want_key.store(true, Ordering::Release);
-                    }
+                let mut s = st.lock().unwrap();
+                if s.retry_recovery((epoch, f), stop_after_finish) {
+                    want_key.store(true, Ordering::Release);
                 }
             }).abort_handle();
             let mut s = self.st.lock().unwrap();
@@ -671,12 +759,7 @@ impl VideoTx {
                 self.want_key.store(true, Ordering::Release);
                 return SubmitOutcome::Rejected;
             };
-            let f = s.frame;
-            s.frame = s.frame.wrapping_add(1);
-            s.latest_clean_rtt = None;
-            let path_epoch = s.path_epoch;
-            s.last_tx_at = Some(now);
-            (f, path_epoch, committed)
+            (s.start_datagram(now, committed.layout().wire_bytes()), s.path_epoch, committed)
         };
 
         let layout = committed.layout();
@@ -704,6 +787,7 @@ impl VideoTx {
             }
             s.ledger.discard_unsent(committed);
             if sent_shards == 0 {
+                s.in_flight.remove(&f);
                 s.sec.skipped += 1;
                 self.key_end.store(0, Ordering::Relaxed);
                 self.want_key.store(true, Ordering::Release);
@@ -712,7 +796,6 @@ impl VideoTx {
             s.sent_shard_bytes += sent_bytes as u64;
             s.tick_tx_bytes += sent_bytes as u64;
             s.offered_frames += 1;
-            s.in_flight.insert(f, (now, payload_len as u64));
             s.sec.sent += 1;
             s.sec.bytes += payload_len as u64;
             s.sec.host_us.push(host_us as f64);
@@ -995,7 +1078,8 @@ mod tests {
             path_epoch: 0,
             pending_grant: None,
             in_flight: HashMap::new(),
-            latest_clean_rtt: None,
+            clean_ack: None,
+            burst_bytes: 0,
             frame: 0,
             sent_shard_bytes: 0,
             offered_frames: 0,
@@ -1016,6 +1100,141 @@ mod tests {
     }
 
     #[test]
+    fn issue18_variable_frames_keep_cadence_when_ack_arrives_during_encode() {
+        let start = Instant::now();
+        let slot = Duration::from_secs_f64(1.0 / 120.0);
+        let encode = Duration::from_millis(5);
+        let run = |rtt: Duration| {
+            let mut s = active_state(start, 8_000_000);
+            let mut acks = VecDeque::<(Instant, Ack)>::new();
+            for i in 0..120 {
+                let plan = start + slot * i;
+                let mut deliver = |s: &mut State, now| {
+                    while acks.front().is_some_and(|&(at, _)| at <= now) {
+                        let (at, ack) = acks.pop_front().unwrap();
+                        s.on_ack(ack, at);
+                    }
+                };
+                deliver(&mut s, plan);
+                let Some(grant) = s.frame_grant(plan, slot, 0) else { continue };
+                let sent = plan + encode;
+                deliver(&mut s, sent);
+                // Two 8.33 ms slots carry 16,666 wire bytes. These frames
+                // average 6.38 Mbps of video and fit including shard headers.
+                let len = if i % 2 == 0 { 1_300 } else { 12_000 };
+                let layout = ShardLayout::new(len, 1200);
+                let mut committed = s.ledger.commit_frame(sent, grant, layout, len).unwrap();
+                let frame = s.start_datagram(sent, layout.wire_bytes());
+                s.ledger.shards_sent(sent, &mut committed, layout.data_shards());
+                acks.push_back((sent + rtt, Ack { frame, recovered: false, resent: false, prev_mask: 0 }));
+            }
+            s.frame
+        };
+        assert_eq!(run(Duration::from_millis(2)), 120);
+        assert_eq!(run(Duration::from_millis(5)), 120);
+    }
+
+    #[test]
+    fn recovery_stop_after_exact_read_keeps_the_decoded_frame_eligible() {
+        let now = Instant::now();
+        let mut s = active_state(now, 8_000_000);
+        s.recovery_epoch = 1;
+        s.recovery_sent = Some((1, 4));
+        assert!(!s.retry_recovery((1, 4), Some(0u32.into())));
+        assert_eq!(s.recovery_sent, Some((1, 4)));
+        assert_eq!(s.recovery_acked_epoch, 0);
+        s.on_key_ready(1, 4, now);
+        assert_eq!(s.recovery_acked_epoch, 1);
+        assert_eq!(s.recovery_sent, None);
+
+        s.recovery_epoch = 2;
+        s.recovery_sent = Some((2, 5));
+        assert!(!s.retry_recovery((1, 4), None));
+        assert!(s.retry_recovery((2, 5), None)); // write failed before finish
+        s.recovery_sent = Some((2, 6));
+        assert!(s.retry_recovery((2, 6), Some(1u32.into())));
+        assert_eq!(s.recovery_sent, None);
+        assert_eq!(s.recovery_acked_epoch, 1);
+    }
+
+    #[test]
+    fn issue18_decoded_key_does_not_freeze_video_while_repaying_its_bytes() {
+        let start = Instant::now();
+        let slot = Duration::from_secs_f64(1.0 / 60.0);
+        let mut s = active_state(start, 6_250_000);
+        s.frame = 2;
+        s.in_flight.insert(0, (start - slot, 1_000)); // lost before recovery
+        s.recovery_epoch = 1;
+        s.recovery_sent = Some((1, 1));
+        s.burst_bytes = 400_000;
+        s.ledger.charge_sent(0, start, 400_000);
+        // KeyReady includes decode time and may cross a capture slot.
+        let decoded = start + Duration::from_millis(20);
+        s.on_key_ready(1, 0, decoded);
+        assert_eq!(s.recovery_sent, Some((1, 1)));
+        assert!(s.frame_grant(decoded, slot, 0).is_none());
+        s.on_key_ready(1, 1, decoded);
+        assert!(s.frame_grant(start + slot * 2, slot, 1).is_none());
+        for i in 2..=60 {
+            let now = start + slot * i;
+            assert!(s.frame_grant(now, slot, 0).is_some(), "skipped slot {i}");
+            let frame = s.start_datagram(now, 3_000);
+            s.ledger.charge_sent(0, now, 3_000);
+            s.on_ack(Ack { frame, recovered: false, resent: false, prev_mask: 0 }, now + Duration::from_millis(2));
+        }
+        assert!(s.burst_bytes < 400_000, "a repaid burst must not subsidize future frames");
+    }
+
+    #[test]
+    fn issue18_large_frames_cannot_stack_burst_allowances() {
+        let start = Instant::now();
+        let slot = Duration::from_millis(10);
+        let mut s = active_state(start, 8_000_000);
+        for i in 0..2 {
+            let now = start + slot * i;
+            assert!(s.frame_grant(now, slot, 0).is_some());
+            let frame = s.start_datagram(now, 100_000);
+            s.ledger.charge_sent(0, now, 100_000);
+            if i == 1 {
+                assert!(s.frame_grant(now, slot, 0).is_none());
+            }
+            s.on_ack(Ack { frame, recovered: false, resent: false, prev_mask: 0 }, now + slot / 2);
+        }
+        // At 1 MB/s both bursts are still charged. A third needs at least
+        // 100 ms of service plus the minimum useful payload.
+        assert!(s.frame_grant(start + slot * 10, slot, 0).is_none());
+        assert!(s.frame_grant(start + slot * 11, slot, 0).is_some());
+        let idle = start + Duration::from_secs(1);
+        assert_eq!(s.frame_grant(idle, slot, 0).unwrap().payload_bytes, 80_000);
+        assert_eq!(s.burst_bytes, 0);
+    }
+
+    #[test]
+    fn issue18_one_pending_frame_needs_recent_clean_delivery_and_no_pressure() {
+        let start = Instant::now();
+        let slot = Duration::from_millis(10);
+        let mut s = active_state(start, 8_000_000);
+        let frame = s.start_datagram(start, 1_000);
+        let clean = Ack { frame, recovered: false, resent: false, prev_mask: 0 };
+        s.on_ack(clean, start + slot / 2);
+        let sent = start + slot;
+        let next = s.start_datagram(sent, 12_000);
+        let plan = sent + slot / 2;
+        assert_eq!(s.grant_window(plan, slot, 0), slot * 2);
+        assert_eq!(s.grant_window(plan, slot, 1), slot);
+        let late = sent + slot + Duration::from_millis(1);
+        assert_eq!(s.grant_window(late, slot, 0), late - sent);
+        s.pressure_until = Some(plan);
+        assert_eq!(s.grant_window(plan, slot, 0), slot);
+        s.pressure_until = None;
+        s.in_flight.insert(20, (start, 1_000));
+        assert_eq!(s.grant_window(plan, slot, 0), slot);
+        s.in_flight.remove(&20);
+        s.on_ack(Ack { frame: next, resent: true, ..clean }, plan);
+        assert_eq!(s.grant_window(plan, slot, 0), slot);
+    }
+
+    #[test]
     fn clean_delivery_absorbs_variable_frames_but_still_repays_every_byte() {
         // At 8 Mbps a 10 ms slot carries 10 kB. The transport empties in
         // 2 ms, and the next encoder starts only 5 ms after submission.
@@ -1026,18 +1245,13 @@ mod tests {
             let mut bytes = 0;
             for i in 0..100 {
                 let plan = start + slot * i;
-                let window = s.grant_window(plan, slot, queued);
-                if s.ledger.frame_grant(plan, window, 0, 0, MIN_PAYLOAD_BYTES).is_none() {
+                if s.frame_grant(plan, slot, queued).is_none() {
                     continue;
                 }
                 let sent = plan + Duration::from_millis(5);
                 let size = if i % 2 == 0 { 17_000 } else { small };
                 s.ledger.charge_sent(0, sent, size);
-                s.last_tx_at = Some(sent);
-                s.latest_clean_rtt = None;
-                let frame = s.frame;
-                s.in_flight.insert(frame, (sent, size as u64));
-                s.frame += 1;
+                let frame = s.start_datagram(sent, size);
                 let ack = Ack { frame, recovered: false, resent: false, prev_mask: 0 };
                 s.on_ack(ack, sent + Duration::from_millis(2));
                 bytes += size;
@@ -1052,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn cadence_headroom_requires_a_clean_ack_of_the_latest_frame_on_a_quiet_path() {
+    fn cadence_headroom_rejects_unrelated_acks_repair_and_pressure() {
         let start = Instant::now();
         let slot = Duration::from_millis(10);
         let now = start + Duration::from_millis(5);
@@ -1179,6 +1393,8 @@ mod tests {
         tx.on_need_key(1);
         assert!(want_key.load(Ordering::Acquire));
         assert!(!tx.key_frame_queued());
+        assert!(matches!(tx.submit(generation, hdr, &[], 1024, 0, 0), SubmitOutcome::Rejected));
+        assert!(!tx.key_frame_queued());
         // Must work from an OS thread outside any Tokio runtime (the real 'capture' thread).
         let tx_cap = tx.clone();
         let SubmitOutcome::Accepted(f1) = std::thread::spawn(move || {
@@ -1199,6 +1415,18 @@ mod tests {
         };
         assert!(tx.st.lock().unwrap().recovery_sent.is_none());
         assert!(matches!(tx.plan(), Plan::Encode { .. }));
+
+        // A truncated body triggers RestartEpoch at the viewer. The next
+        // NeedKey must supersede the stopped stream even without KeyReady.
+        tx.on_need_key(2);
+        let SubmitOutcome::Accepted(f2) = tx.submit(generation, hdr, &[3; 64], 1024, 0, 0) else { panic!() };
+        assert!(!tx.st.lock().unwrap().retry_recovery((2, f2), Some(0u32.into())));
+        assert!(matches!(tx.plan(), Plan::Skip));
+        tx.on_need_key(3);
+        tx.on_key_ready(2, f2);
+        assert!(!tx.key_frame_queued());
+        assert!(matches!(tx.plan(), Plan::Encode { .. }));
+        assert_eq!(tx.st.lock().unwrap().recovery_acked_epoch, 1);
         tx.conn.close(0u32.into(), b"done");
         client.close().await;
     }
