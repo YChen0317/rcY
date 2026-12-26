@@ -476,6 +476,8 @@ impl Capture {
 
     fn enter(&mut self, x: i32, y: i32) -> bool {
         if self.local_buttons != 0 {
+            #[cfg(windows)]
+            native::recheck_after_drag();
             return false;
         }
         #[cfg(windows)]

@@ -507,6 +507,17 @@ impl Drop for Held {
     }
 }
 
+// The provider uses this index to resolve a paste. Other rcY sessions
+// must see it before they consider requesting the item's lazy file URL.
+fn marked_file_item(index: usize) -> Result<Retained<NSPasteboardItem>> {
+    let item = NSPasteboardItem::new();
+    anyhow::ensure!(
+        item.setString_forType(&NSString::from_str(&index.to_string()), &NSString::from_str(ENTRY_TYPE)),
+        "NSPasteboardItem refused the remote file marker"
+    );
+    Ok(item)
+}
+
 /// One pasteboard item per top-level file or folder of the other side's
 /// copy, each a file URL that is fetched when pasted.
 fn paste_items(r: &Remote) -> Result<(Vec<Retained<NSPasteboardItem>>, Retained<PasteProvider>)> {
@@ -525,8 +536,7 @@ fn paste_items(r: &Remote) -> Result<(Vec<Retained<NSPasteboardItem>>, Retained<
         if e.rel.contains('/') {
             continue;
         }
-        let item = NSPasteboardItem::new();
-        item.setString_forType(&NSString::from_str(&i.to_string()), &NSString::from_str(ENTRY_TYPE));
+        let item = marked_file_item(i)?;
         if !item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types) {
             bail!("NSPasteboardItem refused the data provider");
         }
@@ -633,6 +643,24 @@ pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_file_marker_keeps_provider_index_and_suppresses_resync() -> Result<()> {
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let item = marked_file_item(17)?;
+        let url = NSString::from_str("file:///tmp/example");
+        assert!(item.setString_forType(&url, &NSString::from_str(FILE_URL)));
+        // Only the file marker identifies this copy, even after Finder has
+        // materialized a normal file URL.
+        publish_item(&pb, item, false)?;
+        let items = pb.pasteboardItems().unwrap();
+        let posted = items.iter().next().unwrap();
+        assert_eq!(posted.stringForType(&NSString::from_str(ENTRY_TYPE)).unwrap().to_string(), "17");
+        assert_eq!(posted.stringForType(&NSString::from_str(FILE_URL)).unwrap().to_string(), "file:///tmp/example");
+        assert!(read(&pb).is_none());
+        pb.clearContents();
+        Ok(())
+    }
 
     #[test]
     fn remote_pasteboard_is_readable_by_apps_but_not_other_sessions() -> Result<()> {

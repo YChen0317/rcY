@@ -83,8 +83,16 @@ pub(crate) fn check_budget(entries: &[Entry], limit: usize) -> Result<()> {
 #[derive(Clone)]
 pub(crate) struct ServedFile {
     path: PathBuf,
+    // Local only. A path can be replaced while retaining its size and mtime.
+    key: (u64, u64),
     size: u64,
     mtime: u64,
+}
+
+#[cfg(unix)]
+fn clip_file_key(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
 }
 
 impl ServedFile {
@@ -92,23 +100,18 @@ impl ServedFile {
         let left = self.size.checked_sub(offset).context("offset exceeds copied file size")?;
         let mut file = std::fs::File::open(&self.path).with_context(|| self.path.display().to_string())?;
         let meta = file.metadata()?;
+        #[cfg(windows)]
+        let key = crate::files::clip_file_key(&file)?;
+        #[cfg(unix)]
+        let key = clip_file_key(&meta);
         anyhow::ensure!(
-            meta.is_file() && meta.len() == self.size && meta.modified().map_or(0, filetime) == self.mtime,
+            key == self.key && meta.is_file() && meta.len() == self.size
+                && meta.modified().map_or(0, filetime) == self.mtime,
             "{}", crate::i18n::tr("复制后源文件已变化，请重新复制", "Source changed since copy. Copy it again.")
         );
         file.seek(SeekFrom::Start(offset))?;
         Ok((file, left))
     }
-}
-
-pub(crate) fn scan_for_copy(roots: &[PathBuf], limit: usize) -> Result<(Vec<Entry>, Vec<Option<ServedFile>>)> {
-    let (entries, paths) = scan(roots)?;
-    check_budget(&entries, limit)?;
-    // Keep the advertised indices but never serve a directory as a file.
-    let files = entries.iter().zip(paths).map(|(e, path)| {
-        (!e.dir).then_some(ServedFile { path, size: e.size, mtime: e.mtime })
-    }).collect();
-    Ok((entries, files))
 }
 
 pub fn describe(entries: &[Entry]) -> String {
@@ -128,10 +131,13 @@ fn name_ok(rel: &str) -> bool {
 
 /// The copied files and folders, with everything in the folders: the list
 /// sent, and where each entry is here. Blocking (the host's runs as its user).
-pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
+pub(crate) fn scan_for_copy(roots: &[PathBuf], limit: usize) -> Result<(Vec<Entry>, Vec<Option<ServedFile>>)> {
     const MAX_DEPTH: usize = 64;
-    let (mut entries, mut paths) = (Vec::new(), Vec::new());
-    fn walk(path: &Path, rel: String, depth: usize, entries: &mut Vec<Entry>, paths: &mut Vec<PathBuf>) -> Result<()> {
+    let (mut entries, mut files) = (Vec::new(), Vec::new());
+    fn walk(
+        path: &Path, rel: String, depth: usize,
+        entries: &mut Vec<Entry>, files: &mut Vec<Option<ServedFile>>,
+    ) -> Result<()> {
         if depth > MAX_DEPTH {
             bail!("{} has a path nested more than {MAX_DEPTH} folders deep", path.display());
         }
@@ -150,10 +156,30 @@ pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
         if depth > 0 && meta.file_type().is_symlink() {
             return Ok(());
         }
-        let mtime = meta.modified().map_or(0, filetime);
         let dir = meta.is_dir();
-        entries.push(Entry { rel: rel.clone(), dir, size: if dir { 0 } else { meta.len() }, mtime });
-        paths.push(path.to_path_buf());
+        #[cfg(unix)]
+        let key = (!dir).then(|| clip_file_key(&meta));
+        #[cfg(windows)]
+        let (meta, key) = if dir {
+            (meta, None)
+        } else {
+            // Query attributes only. Use the same handle for identity, length
+            // and mtime, and release it before scanning the next entry.
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+            let mut options = std::fs::OpenOptions::new();
+            options.access_mode(FILE_READ_ATTRIBUTES.0);
+            if depth > 0 {
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+            }
+            let file = options.open(path).with_context(|| path.display().to_string())?;
+            (file.metadata()?, Some(crate::files::clip_file_key(&file)?))
+        };
+        let mtime = meta.modified().map_or(0, filetime);
+        let size = if dir { 0 } else { meta.len() };
+        entries.push(Entry { rel: rel.clone(), dir, size, mtime });
+        // Preserve advertised indices without serving directories as files.
+        files.push(key.map(|key| ServedFile { path: path.to_path_buf(), key, size, mtime }));
         if dir {
             let mut list: Vec<_> = std::fs::read_dir(path)
                 .with_context(|| path.display().to_string())?
@@ -161,16 +187,17 @@ pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
                 .collect();
             list.sort_by_key(|e| e.file_name());
             for e in list {
-                walk(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), depth + 1, entries, paths)?;
+                walk(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), depth + 1, entries, files)?;
             }
         }
         Ok(())
     }
     for r in roots {
         let name = r.file_name().ok_or_else(|| anyhow!("{} is a whole drive", r.display()))?;
-        walk(r, name.to_string_lossy().into_owned(), 0, &mut entries, &mut paths)?;
+        walk(r, name.to_string_lossy().into_owned(), 0, &mut entries, &mut files)?;
     }
-    Ok((entries, paths))
+    check_budget(&entries, limit)?;
+    Ok((entries, files))
 }
 
 pub fn encode_list(entries: &[Entry]) -> Vec<u8> {
@@ -1056,6 +1083,32 @@ mod tests {
     }
 
     #[test]
+    fn deferred_reads_reject_replacement_even_with_matching_size_and_mtime() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("rc-clip-id-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root)?;
+        let source = root.join("example");
+        let original = root.join("original");
+        std::fs::write(&source, b"old")?;
+        let modified = source.metadata()?.modified()?;
+        let (_, files) = scan_for_copy(std::slice::from_ref(&source), 3)?;
+        let copy = files[0].as_ref().unwrap();
+        assert_eq!(copy.reopen(0)?.1, 3);
+        // Keep the original alive so its filesystem identifier cannot be reused.
+        std::fs::rename(&source, &original)?;
+        std::fs::write(&source, b"new")?;
+        std::fs::File::options().write(true).open(&source)?.set_modified(modified)?;
+        let replacement = source.metadata()?;
+        assert_eq!((replacement.len(), filetime(replacement.modified()?)), (copy.size, copy.mtime));
+        assert!(copy.reopen(0).is_err());
+        assert!(copy.reopen(1).is_err());
+        std::fs::remove_file(&source)?;
+        std::fs::rename(&original, &source)?;
+        assert_eq!(copy.reopen(1)?.1, 2);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn deferred_file_reads_recheck_size_and_preserve_indices() -> Result<()> {
         let root = std::env::temp_dir().join(format!("rc-clip-budget-{:x}", getrandom::u64().unwrap()));
         std::fs::create_dir(&root)?;
@@ -1123,10 +1176,10 @@ mod tests {
         std::fs::write(root.join("top/b.txt"), b"hello").unwrap();
         std::fs::write(root.join("top/sub/c.bin"), [0u8; 3]).unwrap();
         std::fs::write(root.join("one.txt"), b"1").unwrap();
-        let (entries, paths) = scan(&[root.join("top"), root.join("one.txt")]).unwrap();
+        let (entries, files) = scan_for_copy(&[root.join("top"), root.join("one.txt")], 9).unwrap();
         let rels: Vec<_> = entries.iter().map(|e| (e.rel.as_str(), e.dir, e.size)).collect();
         assert_eq!(rels, vec![("top", true, 0), ("top/b.txt", false, 5), ("top/sub", true, 0), ("top/sub/c.bin", false, 3), ("one.txt", false, 1)]);
-        assert_eq!(paths[3], root.join("top").join("sub").join("c.bin"));
+        assert_eq!(files[3].as_ref().unwrap().path, root.join("top").join("sub").join("c.bin"));
         assert!(entries.iter().all(|e| e.mtime > 116_444_736_000_000_000));
         std::fs::remove_dir_all(&root).unwrap();
     }
