@@ -39,7 +39,7 @@
 
 ### 升級與回退
 
-1. 本次候選版為 `1.4.0-rc.1`。從 [rcY Releases](https://github.com/YChen0317/rcY/releases) 找到相應的 Pre-release 及其 `SHA256SUMS`。Windows 可執行 `Get-FileHash .\remote-control.exe -Algorithm SHA256`，macOS 可執行 `shasum -a 256 remote-control-macos-arm64.zip`，逐一核對摘要。保留前一版安裝包，安排可在主機旁操作的時段，避免遠端操作時中斷唯一的連線。
+1. 本次候選版為 `1.4.0-rc.2`。從 [rcY Releases](https://github.com/YChen0317/rcY/releases) 找到相應的 Pre-release 及其 `SHA256SUMS`。Windows 可執行 `Get-FileHash .\remote-control.exe -Algorithm SHA256`，macOS 可執行 `shasum -a 256 remote-control-macos-arm64.zip`，逐一核對摘要。保留前一版安裝包，安排可在主機旁操作的時段，避免遠端操作時中斷唯一的連線。
 2. 先停止監看、關閉接收和隱私屏，確認本機畫面及鍵鼠已復原。離開大廳，停止相關 CLI 和服務，再備份目前使用的設定檔、同步索引和收件目錄。保留 `settings.txt`、`rcy.json`、`rcy-sync.json`、`rcy-sync-index-*.json` 和 `vdisplay-view.txt`。裝置身分及配對資料（`device.key`、`devices.txt`）須妥善保管，切勿公開或複製到其他電腦。
 3. 兩端都換成相同版本的 rcY，請先從托盤退出舊版大廳，再啟動新版。服務模式下若顯示版本落後，點選「更新背景服務」並完成系統授權，無須先解除安裝。更新會中斷現有連線。若路徑有變，請核對執行檔與金鑰路徑。先以測試資料確認配對與收件目錄，再開啟接收並逐項選擇「啟動監聽」。舊工作只有 `enabled: true` 時會暫停。
 4. 需要回退時再次停止相關程式及服務，使用舊版安裝包與升級前的對應設定、索引。新版能讀取舊版的網路規則。舊版可能拒絕 `trusted_ssids`、`trusted_gateway_macs`、`resume_on_startup`、`sync_receive_revision`、`wsl_host_revision`、`wsl_target_revision` 等未知欄位。另從備份還原被覆寫的檔案。恢復配對記錄前，先核對其間有沒有已撤銷的裝置，避免恢復舊權限。Android 的簽章與版本限制見[發行與更新來源](#發行與更新來源)。
@@ -337,7 +337,7 @@ Windows 和 macOS 作業涵蓋 `clipfiles::tests` 及背景連線隔離。Linux 
 手動執行時將 `tag` 留空，會在建置後彙整 `rcy-release-bundle`，核對所選平台產物，產生 `SHA256SUMS` 和說明。若含 Android，還會驗證簽章、版本碼、APK 摘要及 `latest.json`。清單中的網址依預期標籤產生，演練本身不會建立標籤或發布 GitHub Release。
 
 - Android 發行包沿用 `com.rc.android`，不同簽章無法直接覆蓋安裝。解除安裝會清除應用資料。並行測試可用 `com.rc.android.debug`。含 Android 的發行與演練都需要 `ANDROID_KEYSTORE_B64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`，並核對簽章憑證指紋。金鑰與密碼應離線分開備份，切勿提交至倉庫。
-- Android 應用內更新讀取最新穩定版的 `latest.json`，要求簽章一致且版本碼遞增。候選版須手動下載。`1.4.0-rc.1` 對應 `100400001`，`1.4.0` 對應 `100400099`。若已分發同一簽章的 `1.4.0`，請改用更高版本，例如 `1.4.1-rc.1`（`100400101`），並同步調整工作區、鎖定檔和變更記錄。
+- Android 應用內更新讀取最新穩定版的 `latest.json`，要求簽章一致且版本碼遞增。候選版須手動下載。`1.4.0-rc.2` 對應 `100400002`，`1.4.0` 對應 `100400099`。若已分發同一簽章的 `1.4.0`，請改用更高版本，例如 `1.4.1-rc.1`（`100400101`），並同步調整工作區、鎖定檔和變更記錄。
 - 桌面目前從 [rcY Releases](https://github.com/YChen0317/rcY/releases) 手動下載。Windows 未配置 `UPDATE_PUBLIC_KEY_HEX` 時不會檢查自動更新。將來啟用時需配對保管 Ed25519 私鑰 `UPDATE_SIGNING_KEY`，並先測試簽章、篡改及降版拒絕。`latest.json` 可同時包含 Android 和 Windows 的更新資料。未設定桌面簽章私鑰時會省略 Windows 資料。macOS、Linux 不讀取此清單。Windows 套件未做 Authenticode 簽章，macOS 採臨時簽章。
 - [中繼映像](../.github/workflows/rc-relay-docker.yml) 使用獨立的 `relay-v<工作區版本>` 標籤，發布到 `ghcr.io/ychen0317/rc-relay`。手動留空只建置。候選版不更新 `latest`。Windows 和 Android 選用的 EasyTier 外掛仍由 [上游外掛倉庫](https://github.com/Peteroooooooo/rc-easytier-plugin) 與其 CNB 鏡像提供。
 

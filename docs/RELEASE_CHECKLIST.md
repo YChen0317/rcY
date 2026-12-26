@@ -5,7 +5,7 @@
 ## 1. 冻结版本和构建来源
 
 - [ ] 核对主线提交、工作区和锁定文件。用 `git diff --check`、`cargo metadata --locked --no-deps --format-version 1` 和 `python3 -I .github/scripts/test-release.py` 检查格式、依赖和发布脚本。离线测试需要 PyYAML、Bash、Git、Node.js、jq。
-- [ ] 核实已分发的最高同签名 Android 版本。候选 `1.4.0-rc.1` 的版本码为 `100400001`。若已有 `1.4.0`（`100400099`），先改用 `1.4.1-rc.1`（`100400101`）或更高版本，同步修改 Cargo.toml、Cargo.lock、CHANGELOG 和说明。
+- [ ] 核实已分发的最高同签名 Android 版本。候选 `1.4.0-rc.2` 的版本码为 `100400002`。若已有 `1.4.0`（`100400099`），先改用 `1.4.1-rc.1`（`100400101`）或更高版本，同步修改 Cargo.toml、Cargo.lock、CHANGELOG 和说明。
 - [ ] [rcY CI](../.github/workflows/rcy-ci.yml) 使用候选提交，手动选择 `target=all`。检查 Windows、macOS、Linux 和 Android 日志、忽略项和调试包。确认运行了同步、KVM、剪贴板、隐私、WSL、后台流及旧 Android 固定报文测试。
 - [ ] [Release](../.github/workflows/release.yml) 使用同一提交，选择 `target=rcy`，**tag 留空**。核对四项 Android 签名凭据已就绪，见[使用指南](RCY_MOD_GUIDE.md#發行與更新來源)。签名失败、任何平台失败或作业被取消均不能放行。确认没有新增 GitHub 标签和 Release。
 
@@ -13,7 +13,7 @@
 
 - [ ] 下载 `rcy-release-bundle` 并解压。在 `release-dist` 目录执行 `sha256sum --check --strict SHA256SUMS`，macOS 可用 `shasum -a 256 -c SHA256SUMS`。核对 `release-notes.md` 描述当前版本和签名状态。
 - [ ] Windows x64 的 `remote-control.exe` 未签 Authenticode。验证启动、`--version`、普通模式、安装服务、重启和卸载。macOS ARM64 的 `remote-control-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict "Remote Control.app"`，核对首次授权、重新启动及权限被撤回的提示。
-- [ ] 检查 macOS 的 `Contents/Info.plist`。候选版的 `CFBundleShortVersionString` 为 `1.4.0`，`CFBundleVersion` 为 `1.4.0fc1`，`RCYFullVersion` 与命令行均为 `1.4.0-rc.1`。稳定版不带候选后缀。
+- [ ] 检查 macOS 的 `Contents/Info.plist`。候选版的 `CFBundleShortVersionString` 为 `1.4.0`，`CFBundleVersion` 为 `1.4.0fc2`，`RCYFullVersion` 与命令行均为 `1.4.0-rc.2`。稳定版不带候选后缀。
 - [ ] 用 Android SDK 的 `apksigner verify --print-certs remote-control.apk` 对照工作流固定的 SHA-256 指纹。用 `aapt dump badging remote-control.apk` 核对包名 `com.rc.android`、版本、版本码和 ARM64。将 APK 大小、哈希、版本码与 `latest.json` 逐一比对。演练时下载链接指向将来的标签，尚不可用。
 - [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，桌面用户手动升级。
 

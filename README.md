@@ -19,7 +19,7 @@
   </picture>
 </div>
 
-**rcY 1.4.0-rc.1 候选版**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 查找标为 Pre-release 的对应版本，以该版本实际附件为准。上游安装包不含 rcY 扩展。
+**rcY 1.4.0-rc.2 候选版**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 查找标为 Pre-release 的对应版本，以该版本实际附件为准。上游安装包不含 rcY 扩展。
 
 Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远程文件与同步](plugins/README.md)。两端建议同时升级，避免结束桌面拖放时连带中断同一主机的 SSH。Android 支持虚拟屏与缩放记忆。详见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md) 和[发布验收清单](docs/RELEASE_CHECKLIST.md)。
 
@@ -263,6 +263,6 @@ pause
 
 - 桌面版请从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 手动下载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。rcY 尚未启用桌面自更新。
 - 从相应版本的 `SHA256SUMS` 核对文件摘要。换版前先停止同步、退出程序并停止相关后台服务，保留原安装包及对应配置备份。回退时恢复匹配的程序和配置，另行还原已被覆盖的文件。详见[升级与回退](docs/RCY_MOD_GUIDE.md#升級與回退)。
-- Android 发布包为 `com.rc.android`。应用内更新检查稳定版，要求同签名且版本码更高。`1.4.0-rc.1` 的版本码为 `100400001`，低于 `1.4.0` 的 `100400099`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
+- Android 发布包为 `com.rc.android`。应用内更新检查稳定版，要求同签名且版本码更高。`1.4.0-rc.2` 的版本码为 `100400002`，低于 `1.4.0` 的 `100400099`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
 - EasyTier 是可选的外部插件。Windows 和 Android 继续使用[上游插件仓库](https://github.com/Peteroooooooo/rc-easytier-plugin)及其 CNB 镜像。这两个来源仅用于插件。
 - rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。对应源码见 [rcY 版本标签](https://github.com/YChen0317/rcY/tags)。
