@@ -21,7 +21,7 @@
   </picture>
 </div>
 
-**rcY 1.4.0-rc.1** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Look for the matching pre-release on [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
+**rcY 1.4.0-rc.2** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Look for the matching pre-release on [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
 
 On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Sync](plugins/README.md). Upgrade both ends together to keep SSH sessions independent of desktop drag and drop. Android can remember virtual displays and scaling. See the [rcY guide](docs/RCY_MOD_GUIDE.md) and [release checklist](docs/RELEASE_CHECKLIST.md), both in Chinese.
 
@@ -142,7 +142,7 @@ Describe the devices involved, the action, the expected result and any behavior 
 
 - Get desktop builds from [rcY Releases](https://github.com/YChen0317/rcY/releases). Windows builds have no Authenticode signature. macOS bundles use ad hoc signing and are not notarized. Desktop self-update is disabled until rcY ships signed updates.
 - Verify the download against `SHA256SUMS`. Before switching builds, stop sync, exit the app and stop any related background services. Keep the old build and a matching configuration backup. To roll back, restore both and recover overwritten files separately. See [Upgrade and rollback (Chinese)](docs/RCY_MOD_GUIDE.md#升級與回退).
-- The Android release uses `com.rc.android`. In-app updates check stable releases and require the same certificate and a higher version code. `1.4.0-rc.1` uses `100400001`, below `100400099` for `1.4.0`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
+- The Android release uses `com.rc.android`. In-app updates check stable releases and require the same certificate and a higher version code. `1.4.0-rc.2` uses `100400002`, below `100400099` for `1.4.0`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
 - EasyTier is an optional external plugin. Windows and Android still use the [upstream plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) and its CNB mirror. These sources distribute only the plugin.
 - rcY is a fork of [Remote Control](https://github.com/Peteroooooooo/remote-control) under [AGPL-3.0](LICENSE). Find the corresponding source under [rcY tags](https://github.com/YChen0317/rcY/tags).
 - Report vulnerabilities privately following the [security policy](SECURITY.md).
