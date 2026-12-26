@@ -286,6 +286,7 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
         let command = if std::mem::take(&mut first) {
             Command::Reload
         } else {
+            let retry = sync.retry_at();
             tokio::select! {
                 command = commands.recv() => command.unwrap_or(Command::Stop),
                 Some(()) = events.recv(), if watcher.is_some() => {
@@ -296,6 +297,7 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
                     debounce = None;
                     Command::Reload
                 }
+                _ = tokio::time::sleep_until(retry.unwrap_or_else(tokio::time::Instant::now)), if retry.is_some() => Command::Reload,
                 _ = tokio::time::sleep(Duration::from_secs(30)), if watcher.is_none() => Command::Reload,
             }
         };

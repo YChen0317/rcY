@@ -1191,6 +1191,7 @@ struct Control {
 struct Status {
     running: bool,
     watching: bool,
+    retry_now: bool,
     last_sync: Option<String>,
     completed: usize,
     total: usize,
@@ -1532,15 +1533,26 @@ pub fn run(args: Args) -> Result<()> {
     execute(args, Source { key: &key, node: client::default_query() }, "", &Arc::new(Control::default()), None)
 }
 
+struct LaunchRetry {
+    task: config::Task,
+    at: Instant,
+    delay: Duration,
+}
+
 /// SceneManager owns the watch plan. A disabled task allocates no runtime,
 /// filesystem watcher or network connection until explicitly synced.
 #[derive(Default)]
 pub(crate) struct Supervisor {
     planned: Vec<config::Task>,
+    retries: HashMap<String, LaunchRetry>,
     receiver: Option<String>,
 }
 
 impl Supervisor {
+    pub(crate) fn retry_at(&self) -> Option<Instant> {
+        self.retries.values().map(|retry| retry.at).min()
+    }
+
     pub(crate) fn reload(&mut self, key: &Path, node: client::NodeQuery) {
         let receiver = crate::rcy::Config::load(key).ok().map(|cfg| cfg.sync_root_dir);
         let restart = receiver != self.receiver;
@@ -1550,27 +1562,72 @@ impl Supervisor {
             Vec::new()
         });
         let next: Vec<_> = tasks.into_iter().filter(|task| task.enabled).collect();
+        // Re-read the saved plan on every retry. Stop, removal and edits must
+        // cancel stale deadlines, even if no worker ever started.
+        self.retries.retain(|_, retry| !restart && next.contains(&retry.task));
         self.planned.retain(|old| {
-            if !restart && next.contains(old) {
-                return true;
+            if restart || !next.contains(old) {
+                task_control(&old.id).stop.notify_one();
+                return false;
             }
-            task_control(&old.id).stop.notify_one();
+            let control = task_control(&old.id);
+            let status = control.status.lock().unwrap();
+            if status.running {
+                return status.watching;
+            }
+            // The thread started, but setup (e.g. installing the watcher)
+            // failed. Drop wakes the manager; never spin on that notification.
+            let delay = Duration::from_secs(30);
+            self.retries.insert(
+                old.id.clone(),
+                LaunchRetry {
+                    task: old.clone(),
+                    at: Instant::now() + delay,
+                    delay,
+                },
+            );
             false
         });
         for task in next {
             if self.planned.contains(&task) {
                 continue;
             }
+            let control = task_control(&task.id);
+            let mut status = control.status.lock().unwrap();
+            let immediate = std::mem::take(&mut status.retry_now);
             // A cancelled worker may still be flushing its index. Its Drop
             // schedules another reload. Never block KVM/SSH waiting on disk.
-            if task_control(&task.id).status.lock().unwrap().running {
+            if status.running {
+                self.retries.remove(&task.id);
+                continue;
+            }
+            drop(status);
+            if !immediate
+                && self
+                    .retries
+                    .get(&task.id)
+                    .is_some_and(|retry| retry.at > Instant::now())
+            {
                 continue;
             }
             let ctx = crate::rcy::LOBBY.get().cloned().unwrap_or_default();
-            if let Err(e) = start_task(key, node.clone(), &task, false, ctx) {
-                task_control(&task.id).status.lock().unwrap().error = format!("{e:#}");
+            let previous = self.retries.remove(&task.id);
+            match start_task(key, node.clone(), &task, false, ctx) {
+                Ok(()) => self.planned.push(task),
+                Err(e) => {
+                    let delay = previous.map_or(Duration::from_secs(1), |r| (r.delay * 2).min(IO_WAIT));
+                    task_control(&task.id).status.lock().unwrap().error =
+                        format!("{e:#} · {} {} s", tr("将在以下时间后重试", "Retry in"), delay.as_secs());
+                    self.retries.insert(
+                        task.id.clone(),
+                        LaunchRetry {
+                            task,
+                            at: Instant::now() + delay,
+                            delay,
+                        },
+                    );
+                }
             }
-            self.planned.push(task);
         }
         if let Some(ctx) = crate::rcy::LOBBY.get() {
             ctx.request_repaint();
@@ -1826,9 +1883,16 @@ impl TaskPanel {
             }
             Action::Once(i) => {
                 let control = task_control(&tasks[i].id);
-                if control.status.lock().unwrap().running {
+                let mut status = control.status.lock().unwrap();
+                if status.running {
                     control.now.notify_one();
+                } else if tasks[i].enabled {
+                    // Retry the enabled watch, not a one-shot job that exits.
+                    status.retry_now = true;
+                    drop(status);
+                    crate::rcy::manager::reload();
                 } else {
+                    drop(status);
                     start_task(&self.key, node, &tasks[i], true, ctx)?;
                 }
             }
@@ -2109,6 +2173,61 @@ mod tests {
         control.worker.lock().unwrap().take().unwrap().join().unwrap();
         assert!(!control.status.lock().unwrap().running);
         TASKS.lock().unwrap().retain(|(id, _)| id != "restored");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_source_retries_only_while_enabled_and_recovers_as_a_watch() -> Result<()> {
+        let _test = SCENE_TEST.lock().unwrap();
+        let profile = TestDir::new()?;
+        let key = profile.0.join("device.key");
+        let node: client::NodeQuery = Arc::new(|_| Ok(String::new()));
+        let mut task = config::Task {
+            id: "offline-drive".into(),
+            enabled: true,
+            device: "peer".into(),
+            local_dir: profile.0.join("removable"),
+            ..Default::default()
+        };
+        let save = |task: &config::Task| config::save(&config::path(&key), std::slice::from_ref(task));
+        save(&task)?;
+        let mut supervisor = Supervisor::default();
+        supervisor.reload(&key, node.clone());
+        assert!(supervisor.planned.is_empty());
+        assert_eq!(supervisor.retries[&task.id].delay, Duration::from_secs(1));
+        let first = Instant::now() + IO_WAIT;
+        supervisor.retries.get_mut(&task.id).unwrap().at = first;
+        assert!(!task_control(&task.id).status.lock().unwrap().running);
+        supervisor.reload(&key, node.clone());
+        assert_eq!(supervisor.retry_at(), Some(first));
+        supervisor.retries.get_mut(&task.id).unwrap().at = Instant::now();
+        supervisor.reload(&key, node.clone());
+        assert_eq!(supervisor.retries[&task.id].delay, Duration::from_secs(2));
+        task.enabled = false;
+        save(&task)?;
+        supervisor.reload(&key, node.clone());
+        assert!(supervisor.retry_at().is_none());
+        task.enabled = true;
+        save(&task)?;
+        supervisor.reload(&key, node.clone());
+        let mut panel = TaskPanel::load(&key);
+        panel.apply(Action::Once(0), egui::Context::default(), node.clone())?;
+        assert!(task_control(&task.id).status.lock().unwrap().retry_now);
+        supervisor.reload(&key, node.clone());
+        assert_eq!(supervisor.retries[&task.id].delay, Duration::from_secs(2));
+        fs::create_dir(&task.local_dir)?;
+        supervisor.retries.get_mut(&task.id).unwrap().at = Instant::now();
+        supervisor.reload(&key, node.clone());
+        assert!(supervisor.retry_at().is_none());
+        assert_eq!(supervisor.planned.len(), 1);
+        let control = task_control(&task.id);
+        let status = control.status.lock().unwrap().clone();
+        assert!(status.running && status.watching);
+        task.enabled = false;
+        save(&task)?;
+        supervisor.reload(&key, node);
+        control.worker.lock().unwrap().take().unwrap().join().unwrap();
+        TASKS.lock().unwrap().retain(|(id, _)| id != &task.id);
         Ok(())
     }
 
