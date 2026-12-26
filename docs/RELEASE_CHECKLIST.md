@@ -13,6 +13,7 @@
 
 - [ ] 下载 `rcy-release-bundle` 并解压。在 `release-dist` 目录执行 `sha256sum --check --strict SHA256SUMS`，macOS 可用 `shasum -a 256 -c SHA256SUMS`。核对 `release-notes.md` 描述当前版本和签名状态。
 - [ ] Windows x64 的 `remote-control.exe` 未签 Authenticode。验证启动、`--version`、普通模式、安装服务、重启和卸载。macOS ARM64 的 `remote-control-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict "Remote Control.app"`，核对首次授权、重新启动及权限被撤回的提示。
+- [ ] 检查 macOS 的 `Contents/Info.plist`。候选版的 `CFBundleShortVersionString` 为 `1.4.0`，`CFBundleVersion` 为 `1.4.0fc1`，`RCYFullVersion` 与命令行均为 `1.4.0-rc.1`。稳定版不带候选后缀。
 - [ ] 用 Android SDK 的 `apksigner verify --print-certs remote-control.apk` 对照工作流固定的 SHA-256 指纹。用 `aapt dump badging remote-control.apk` 核对包名 `com.rc.android`、版本、版本码和 ARM64。将 APK 大小、哈希、版本码与 `latest.json` 逐一比对。演练时下载链接指向将来的标签，尚不可用。
 - [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，桌面用户手动升级。
 

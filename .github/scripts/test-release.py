@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -154,6 +155,16 @@ class ReleaseTests(unittest.TestCase):
     def test_stable_version(self):
         self.set_version("1.4.0")
         self.check_bundle(self.make_android_bundle("v1.4.0", 100400099))
+
+    def test_macos_candidate_and_stable_bundle_metadata(self):
+        script = HERE.parents[1] / "apps/remote-control/macos/bundle-info.sh"
+        for version, build in (("1.4.0-rc.1", "1.4.0fc1"), ("1.4.0-rc.98", "1.4.0fc98"), ("1.4.0", "1.4.0")):
+            info = plistlib.loads(subprocess.check_output(["bash", script, version]))
+            self.assertEqual(info["CFBundleShortVersionString"], "1.4.0")
+            self.assertEqual(info["CFBundleVersion"], build)
+            self.assertEqual(info["RCYFullVersion"], version)
+        for invalid in ("1.4.0-rc.0", "1.4.0-rc.256", "1.4.0&", "1.4.0-rc.X"):
+            self.assertNotEqual(subprocess.run(["bash", script, invalid], capture_output=True).returncode, 0)
 
     def test_all_platform_assets(self):
         env = self.make_android_bundle("", 100400001)
