@@ -4,7 +4,7 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 
 ## 能做什么
 
-**Mac 作主控**（控制 Windows 或另一台 Mac）
+**Mac 作主控**（控制 Windows、Linux 或另一台 Mac）
 
 - 大厅（设备列表、连接码、二维码、设置）、菜单栏图标；关窗只是隐藏，菜单栏里可再打开或退出
 - 会话窗口：VideoToolbox 硬解 H.264 / HEVC（含 HEVC 4:4:4）、对方声音、剪贴板同步、全屏
@@ -16,7 +16,7 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
   - 只读会话不能改对方的东西（缩放、虚拟屏、拉窗口、隐私屏、对方音量）；对方是 Windows 且没装虚拟屏驱动时，隐私屏下面有「远程安装虚拟屏驱动」
 - 终端与 CLI：`remote-control shell / exec / cp / windows / shot …` 与 Windows 用法相同
 
-**Mac 作被控**（被 Windows、Android、iOS 或另一台 Mac 控制）
+**Mac 作被控**（被 Windows、Linux、Android、iOS 或另一台 Mac 控制）
 
 - ScreenCaptureKit 采集屏幕 + VideoToolbox 硬件编码（H.264 / HEVC 4:2:0；主控端开「文字清晰」时为 HEVC 4:4:4）
 - 系统声音采集（macOS 13+），主控端可调 Mac 的音量
@@ -66,23 +66,23 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 ## 系统要求
 
 - macOS 13 Ventura 及以上（系统声音采集需要 13+），Apple Silicon 或 Intel
-- 开发测试环境：macOS 27.0.1，Apple M4 Max
+- 先从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 选择对应架构的压缩包，解压后将 `Remote Control.app` 拖到「应用程序」。当前发布包采用临时签名，未经 Apple 公证。
 
 ## 构建与打包
 
 调试构建（日常开发默认）：
 
 ```bash
-cargo build -p remote-control
+cargo build --locked -p remote-control
 apps/remote-control/macos/make-app.sh          # 生成 target/macos/Remote Control.app
 open "target/macos/Remote Control.app"          # 启动大厅
 ```
 
-发布构建（仅发版时）：
+有 Developer ID 证书且需要分发签名时，将示例换成本机证书名。脚本默认读取工作区版本。
 
 ```bash
-cargo build --release -p remote-control
-RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
+cargo build --release --locked -p remote-control
+RC_SIGN_MODE=release RC_SIGN_IDENTITY="Developer ID Application: …" \
   apps/remote-control/macos/make-app.sh target/release/remote-control
 ```
 
@@ -107,13 +107,12 @@ RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
 注意事项：
 
 - **权限绑定在代码签名上**。ad hoc 签名每次构建都会变，macOS 会把它当成新应用：开关看着是开的，其实是给旧版本的。开发时在每台 Mac 上运行一次 `apps/remote-control/macos/dev-cert.sh`，生成名为「Remote Control Dev」的自签名证书（放在单独的钥匙串里），之后 `make-app.sh` 都用它签名，重新构建后权限仍然有效。这个证书只适合开发机：本用户的任何程序都能用它签名，从而继承你给的权限。
-- **正式发布要用 Developer ID 签名并公证**。这样用户只需在首次使用时授权一次，以后更新也不用重新授权（签名主体不变）。录屏和辅助功能这两项 macOS 不允许程序替用户打开，最多引导到对应页面，这是系统的限制，所有远控软件都一样。
+- **如需 Apple 公证，请用 Developer ID 签名并另行提交公证**。保持签名主体一致有助于保留已授予的权限。录屏和辅助功能这两项 macOS 不允许程序替用户打开，最多引导到对应页面，这是系统的限制，所有远控软件都一样。
 - macOS 15 起，系统会**定期再次询问**是否继续允许录屏（「…正在绕过系统私有窗口选择器」）。只有 Apple 审批的 `com.apple.developer.persistent-content-capture` 权利（需付费开发者账号申请）或 MDM 才能去掉。
 - **通过 SSH 启动的进程拿不到屏幕录制权限**（权限会记在 sshd 头上）。远程调试时要用 `open` 启动，让 app 包成为负责进程：
 
   ```bash
-  open -n "target/macos/Remote Control.app" --stdout /tmp/rc.out --stderr /tmp/rc.err \
-    --args host --allow <主控端设备 ID>
+  open -n "target/macos/Remote Control.app" --args host
   ```
 
 ## 后台运行（Mac 上的「服务」）
@@ -143,20 +142,10 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 - 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
 - HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
 - Agent 的 `shot` 与 `ui`（Windows UI Automation）在 Mac 被控端暂未支持。
-- 自动更新：Mac 版检查的是发布附件 `latest-macos.json`（与 Windows 的 `latest.json` 分开），发版流程还没有产出它，所以目前只能手动更新。
+- [Mac 版没有自动更新清单](../../apps/remote-control/src/release.rs)。请从 rcY Releases 手动更新。
 
-## 测试情况
+## 开发与验收
 
-| 方向 | 结果 |
-| --- | --- |
-| Mac 主控 → Windows 被控（v1.2.6） | ✅ 局域网直连、VideoToolbox 硬解画面、鼠标点击、键盘 |
-| Windows 主控（v1.2.6）→ Mac 被控 | ✅ 局域网直连 58 fps、显示器列表、音量同步 |
-| Windows → Mac 粘贴文件 | ✅ 文件夹与文件、修改时间保留 |
-| Mac ↔ Mac | ✅ 画面、HEVC 4:4:4（SPS chroma_format_idc = 3） |
-| 隐私屏 | ✅ 遮罩上屏且不进采集画面、注入的键鼠可通过、关闭干净；本地键鼠屏蔽待真机手动确认 |
-| 后台运行 | ✅ launchd 启动的大厅可采集，kill -9 后 10 秒内重启，电源断言生效 |
-| 断开后锁屏 | 待测试（不在开发机上锁屏） |
-| Android → Mac 被控 | ✅ 画面、鼠标拖动 / 单击 / 双击（真机）；MuMu 模拟器经连接码连入、弹窗确认后推流；导播台缩略图与甩屏待测（本机只有一块屏） |
-| iOS → Mac 被控 | 待测试 |
-
-单元测试：`cargo test -p rc-ident -p rc-proto -p rc-stream -p remote-control` 在 macOS 上全部通过（Windows 专用测试已用 `#[cfg(windows)]` 隔开）。
+- [rcY 使用指南](../RCY_MOD_GUIDE.md#桌面輸入剪貼簿與顯示)说明智能快捷键、本地输入法、剪贴板和显示记忆。
+- [构建与测试](../DEVELOPMENT.md#构建与测试)列出桌面回归命令。验证被控端时，用上面打包好的 App 重新检查系统权限。
+- [真机验收](../DEVELOPMENT.md#真机验收)涵盖跨屏、KVM、隐私屏、剪贴板和文件传输。另测登录自动启动、菜单栏退出、断开后锁屏和移动端连接。

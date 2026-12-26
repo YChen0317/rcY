@@ -1,11 +1,17 @@
 # Privacy & Virtual Display Stress Suite
 
-Consolidated end-to-end stress runner for privacy screen and virtual display regressions. Runs with an isolated temporary `APPDATA` under `--out` and never mutates the real `%APPDATA%\remote-control\` directory.
+Use [this runner](privacy-vdisplay-stress.mjs) for attended Windows end-to-end tests. It launches viewers with a separate `APPDATA` under the output directory and can reuse your real device key to connect.
+
+> [!WARNING]
+> Only target an authorized test computer with a local recovery path. The runner can close **all** virtual displays on the host, including existing ones. The golden suite can lock the workstation. Save any work first and keep logs private.
 
 ## Usage
 
-```sh
-node tools/stress/privacy-vdisplay-stress.mjs --device <name-or-id> [options]
+From the repository root, check the options first. The second command runs the suite. Replace `test-pc` with the intended test device.
+
+```powershell
+node tools/stress/privacy-vdisplay-stress.mjs --help
+node tools/stress/privacy-vdisplay-stress.mjs --device test-pc --exe target/debug/remote-control.exe
 ```
 
 ## Options

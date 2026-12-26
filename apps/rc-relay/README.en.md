@@ -11,20 +11,12 @@ Private relay server for Remote Control, forwarding end-to-end encrypted traffic
 
 ## Docker Deployment
 
-Using [deploy/docker-compose.yml](deploy/docker-compose.yml):
+From the repository root on a Linux Docker host, start the relay with the [Compose file](deploy/docker-compose.yml). For a dynamic IP address see the [home relay guide](../../docs/guides/home-relay.en.md).
 
-```yaml
-services:
-  rc-relay:
-    image: ghcr.io/ychen0317/rc-relay:latest
-    container_name: rc-relay
-    restart: unless-stopped
-    network_mode: host
-    volumes:
-      - rc-relay:/var/lib/rc-relay
+Relay images use separate `relay-v*` tags. Compose uses `latest` for stable builds. For a release candidate, check that its image is available and set the image tag to the matching version.
 
-volumes:
-  rc-relay:
+```sh
+docker compose -f apps/rc-relay/deploy/docker-compose.yml up -d
 ```
 
 1. Open `7843/TCP` + `7843/UDP` (relay & control; UDP data acceleration with seamless TCP fallback) and `7842/UDP` (hole-punch assist).
@@ -74,32 +66,43 @@ Persistent state (relay codes, members, self-signed certificate) is stored in `/
 
 Run `ui` inside the container (or `docker exec -it rc-relay ui` on the host) to open the terminal UI. Removing a member or kicking a guest takes effect within 1 second.
 
+![Relay terminal UI](../../docs/images/relay-tui.png)
+
 | Command | Description |
 | --- | --- |
 | `rc-relay serve [--public …]` | Start the relay server and print the initial relay code |
 | `rc-relay` / `rc-relay ui` | Open TUI (`n` new code, `c` copy code, `r` rename, `d` delete/kick, `u` undo) |
 | `rc-relay ui --demo` | Preview the TUI with mock data |
 | `rc-relay codes` | Print all relay codes and attached devices in plain text |
-| `rc-relay claim <code > [--name name] [--key key-file]` | Claim a relay code from the CLI |
+| `rc-relay claim <code> [--name name] [--key key-file]` | Claim a relay code from the CLI |
 
 ---
 
 ## Building from Source & Self-Check
 
-**Build & systemd:**
+Run the debug build from the repository root. For deployment add `--release`.
 
 ```bash
-cargo build --release -p rc-relay
+cargo build --locked -p rc-relay
 ```
 
 See [deploy/rc-relay.service](deploy/rc-relay.service) and [deploy/config.example.toml](deploy/config.example.toml) for systemd deployment.
 
-**Connectivity self-check:**
+### Connectivity check
+
+The [test client](examples/relay_check.rs) replaces and clears the test member’s guest list. Use a disposable member. Set `RELAY_CODE` and `RELAY_URL` to the test relay code and its HTTPS URL. Remove the test member after the check.
 
 ```bash
-cargo run --release -p rc-relay --example relay_check -- keygen owner.key
-cargo run --release -p rc-relay -- claim <relay-code> --key owner.key --name check
-cargo run --release -p rc-relay --example relay_check -- run https://relay.example.com:7843 owner.key
+(
+  set -eu
+  test -n "$RELAY_CODE" && test -n "$RELAY_URL" || exit 1
+  test_dir=$(mktemp -d)
+  key="$test_dir/owner.key"
+  trap 'rm -f "$key" && rmdir "$test_dir"' EXIT
+  cargo run --locked -p rc-relay --example relay_check -- keygen "$key"
+  cargo run --locked -p rc-relay -- claim "$RELAY_CODE" --key "$key" --name check
+  cargo run --locked -p rc-relay --example relay_check -- run "$RELAY_URL" "$key"
+)
 ```
 
 ---
