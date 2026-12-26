@@ -58,6 +58,17 @@ pub(super) fn on_hook_thread() -> bool {
     !STATE.get().is_null()
 }
 
+// The hook may have been installed in the middle of a drag. Check the
+// actual buttons on the message thread, outside the low-level callback.
+fn button_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
+}
+
 pub(super) fn post_cursor(request: &Handoff) -> Result<()> {
     if STATE.get().is_null() { return Ok(()); }
     let (msg, x, y) = match *request {
@@ -259,6 +270,10 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
             if msg.hwnd.0.is_null() {
                 match msg.message {
                     ENTER => {
+                        if button_held() || (*STATE.get()).pending_entry.is_none() {
+                            (*STATE.get()).pending_entry = None;
+                            continue;
+                        }
                         let result = CursorGuard::enter();
                         cursor = finish_entry(&mut *STATE.get(), result);
                     }
@@ -284,6 +299,18 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_press_cancels_a_queued_cursor_warp() {
+        let (tx, rx) = input_channel();
+        let (handoff, requests) = mpsc::channel(2);
+        let mut c = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        c.pending_entry = Some((1, 1));
+        assert!(!c.event(Msg::MouseButton { button: 0, down: true }));
+        assert!(c.pending_entry.is_none());
+        assert!(!c.event(Msg::MouseButton { button: 0, down: false }));
+        assert!(!c.remote && requests.is_empty() && rx.rx.is_empty());
+    }
 
     #[test]
     fn cursor_confinement_refuses_only_one_crossing_without_disabling_capture() {

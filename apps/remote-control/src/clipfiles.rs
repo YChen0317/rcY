@@ -67,6 +67,50 @@ pub struct Entry {
     pub mtime: u64,
 }
 
+/// Files are fetched lazily. Bound the bytes represented by a copy as well
+/// as the serialized list size, on both sides, including older senders.
+pub(crate) fn check_budget(entries: &[Entry], limit: usize) -> Result<()> {
+    let mut remaining = limit as u64;
+    for entry in entries {
+        anyhow::ensure!(!entry.dir || entry.size == 0, "invalid clipboard directory size");
+        remaining = remaining.checked_sub(entry.size).context(
+            crate::i18n::tr("复制的文件总量超过剪贴板限制", "Copied files exceed the clipboard size limit")
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct ServedFile {
+    path: PathBuf,
+    size: u64,
+    mtime: u64,
+}
+
+impl ServedFile {
+    fn reopen(&self, offset: u64) -> Result<(std::fs::File, u64)> {
+        let left = self.size.checked_sub(offset).context("offset exceeds copied file size")?;
+        let mut file = std::fs::File::open(&self.path).with_context(|| self.path.display().to_string())?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() == self.size && meta.modified().map_or(0, filetime) == self.mtime,
+            "{}", crate::i18n::tr("复制后源文件已变化，请重新复制", "Source changed since copy. Copy it again.")
+        );
+        file.seek(SeekFrom::Start(offset))?;
+        Ok((file, left))
+    }
+}
+
+pub(crate) fn scan_for_copy(roots: &[PathBuf], limit: usize) -> Result<(Vec<Entry>, Vec<Option<ServedFile>>)> {
+    let (entries, paths) = scan(roots)?;
+    check_budget(&entries, limit)?;
+    // Keep the advertised indices but never serve a directory as a file.
+    let files = entries.iter().zip(paths).map(|(e, path)| {
+        (!e.dir).then_some(ServedFile { path, size: e.size, mtime: e.mtime })
+    }).collect();
+    Ok((entries, files))
+}
+
 pub fn describe(entries: &[Entry]) -> String {
     let files = entries.iter().filter(|e| !e.dir).count();
     let bytes: u64 = entries.iter().map(|e| e.size).sum();
@@ -325,25 +369,23 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
-pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
+pub(crate) async fn serve(
+    mut send: SendStream, mut recv: RecvStream,
+    lookup: impl FnOnce(u32, u32) -> Option<ServedFile>, service: bool,
+) -> Result<u64> {
     let mut head = [0u8; 16];
     recv.read_exact(&mut head).await?;
     let seq = u32::from_be_bytes(head[0..4].try_into()?);
     let index = u32::from_be_bytes(head[4..8].try_into()?);
     let offset = u64::from_be_bytes(head[8..16].try_into()?);
-    let opened = match path(seq, index) {
+    let opened = match lookup(seq, index) {
         None => Err(anyhow!("{}", crate::i18n::tr(
             "这份复制的文件已经不在了，请重新复制",
             "The copied files are no longer available; please copy them again",
         ))),
-        Some(p) => tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64)> {
-            let mut f = crate::term_proc::as_user(service, || std::fs::File::open(&p))?
-                .map_err(|e| anyhow!("{}{}{e}", p.display(), crate::i18n::tr("：", ": ")))?;
-            let len = f.metadata()?.len();
-            f.seek(SeekFrom::Start(offset.min(len)))?;
-            Ok((f, len.saturating_sub(offset)))
-        })
-        .await?,
+        Some(file) => tokio::task::spawn_blocking(move || {
+            crate::term_proc::as_user(service, || file.reopen(offset))?
+        }).await?,
     };
     let (mut file, mut left) = match opened {
         Ok(o) => o,
@@ -642,7 +684,9 @@ impl FileStream {
         let pos = st.pos;
         let n = src.rt.block_on(async {
             if st.open.is_none() {
-                st.open = Some(tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, self.index, pos)).await??);
+                let (stream, left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, self.index, pos)).await??;
+                anyhow::ensure!(left == self.entry.size - pos, "clipboard file size changed since copy");
+                st.open = Some((stream, left));
             }
             let (recv, left) = st.open.as_mut().expect("opened");
             let want = buf.len().min(*left as usize);
@@ -845,18 +889,21 @@ pub struct FilesData {
     cf_desc: u16,
     cf_contents: u16,
     cf_effect: u16,
+    cf_no_sync: u16,
 }
 
 #[cfg(windows)]
-pub fn data_object(src: Arc<Source>, entries: Arc<Vec<Entry>>) -> IDataObject {
-    FilesData {
+pub fn data_object(src: Arc<Source>, entries: Arc<Vec<Entry>>) -> Result<IDataObject> {
+    let cf_no_sync = crate::clipboard::no_sync_format() as u16;
+    anyhow::ensure!(cf_no_sync != 0, "cannot register clipboard origin marker");
+    Ok(FilesData {
         src,
         entries,
         cf_desc: format(CFSTR_FILEDESCRIPTORW),
         cf_contents: format(CFSTR_FILECONTENTS),
         cf_effect: format(CFSTR_PREFERREDDROPEFFECT),
-    }
-    .into()
+        cf_no_sync,
+    }.into())
 }
 
 #[cfg(windows)]
@@ -889,7 +936,7 @@ impl FilesData {
         }
         let (tymed, ok_index) = if f.cfFormat == self.cf_contents {
             (TYMED_ISTREAM, usize::try_from(f.lindex).is_ok_and(|i| self.entries.get(i).is_some_and(|e| !e.dir)))
-        } else if f.cfFormat == self.cf_desc || f.cfFormat == self.cf_effect {
+        } else if f.cfFormat == self.cf_desc || f.cfFormat == self.cf_effect || f.cfFormat == self.cf_no_sync {
             (TYMED_HGLOBAL, true)
         } else {
             return Err(DV_E_FORMATETC);
@@ -924,7 +971,13 @@ impl IDataObject_Impl for FilesData_Impl {
                 pUnkForRelease: std::mem::ManuallyDrop::new(None),
             });
         }
-        let bytes = if f.cfFormat == self.cf_desc { self.descriptors() } else { DROPEFFECT_COPY.0.to_le_bytes().to_vec() };
+        let bytes = if f.cfFormat == self.cf_desc {
+            self.descriptors()
+        } else if f.cfFormat == self.cf_no_sync {
+            vec![1]
+        } else {
+            DROPEFFECT_COPY.0.to_le_bytes().to_vec()
+        };
         Ok(STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as u32,
             u: STGMEDIUM_0 { hGlobal: global(&bytes)? },
@@ -966,6 +1019,7 @@ impl IDataObject_Impl for FilesData_Impl {
             formatetc(self.cf_desc, -1, TYMED_HGLOBAL),
             formatetc(self.cf_contents, -1, TYMED_ISTREAM),
             formatetc(self.cf_effect, -1, TYMED_HGLOBAL),
+            formatetc(self.cf_no_sync, -1, TYMED_HGLOBAL),
         ];
         unsafe { SHCreateStdEnumFmtEtc(&list) }
     }
@@ -986,6 +1040,41 @@ impl IDataObject_Impl for FilesData_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_files_budget_counts_the_batch_even_with_a_tiny_legacy_list() -> Result<()> {
+        let file = |name: &str, size| Entry { rel: name.into(), dir: false, size, mtime: 0 };
+        let entries = [file("a", 750_000), file("b", 298_576)];
+        let list = encode_list(&entries);
+        assert!(list.len() < 1024);
+        let decoded = decode_list(&list)?;
+        check_budget(&decoded, 1 << 20)?;
+        assert!(check_budget(&decoded, (1 << 20) - 1).is_err());
+        assert!(check_budget(&[file("a", 1), file("b", u64::MAX)], usize::MAX).is_err());
+        assert!(check_budget(&[Entry { dir: true, ..file("a", 1) }], 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_file_reads_recheck_size_and_preserve_indices() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("rc-clip-budget-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root)?;
+        let source = root.join("example");
+        std::fs::write(&source, b"1234")?;
+        let roots = std::slice::from_ref(&root);
+        assert!(scan_for_copy(roots, 3).is_err());
+        let (_, files) = scan_for_copy(roots, 4)?;
+        assert!(files[0].is_none());
+        let copy = files[1].as_ref().unwrap();
+        assert_eq!(copy.reopen(1)?.1, 3);
+        assert_eq!(copy.reopen(4)?.1, 0);
+        assert!(copy.reopen(5).is_err());
+        std::fs::write(&source, b"12345")?;
+        assert!(copy.reopen(0).is_err());
+        std::fs::remove_file(source)?;
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn paste_stream_resets_idle_budget_and_rejects_stalls_and_eof() -> Result<()> {
