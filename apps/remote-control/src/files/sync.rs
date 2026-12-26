@@ -44,6 +44,12 @@ pub struct Args {
     folders: Vec<PathBuf>,
     #[arg(long)]
     watch: bool,
+    #[arg(long, default_value = "", help = tr(
+        "单个源目录的远端相对子目录，默认沿用目录名",
+        "Remote relative directory for a single source. Defaults to its folder name."))]
+    remote_subdir: String,
+    #[arg(long, help = tr("包含未被忽略或排除的隐藏文件", "Include hidden files and dotfiles unless ignored or excluded."))]
+    include_hidden: bool,
     #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u32).range(1..=10000))]
     max_files: u32,
     #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(64..=1048576))]
@@ -237,7 +243,8 @@ impl Replacement {
                     FileRenameInfo,
                     info.cast(),
                     size as u32,
-                )?;
+                )
+                .map_err(|err| std::io::Error::from_raw_os_error(err.code().0 & 0xffff))?;
             }
         }
         self.committed = true;
@@ -335,11 +342,28 @@ fn receive_file(
     temp.publish(dest, len)
 }
 
+async fn denied(tx: &mut SendStream) -> Result<()> {
+    let reason = format!(
+        "permanent: {}",
+        tr("远端未启用目录同步接收", "Folder sync is disabled on the remote host")
+    );
+    send(tx, ERROR, reason.as_bytes()).await
+}
+
 pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &Path) -> Result<()> {
     // Bound concurrent live streams, not the number of files in their lifetime.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    let _permit = SLOTS.try_acquire()?;
-    ensure!(crate::rcy::Config::load(key)?.sync_receive, "sync is disabled");
+    let Ok(_permit) = SLOTS.try_acquire() else {
+        let reason = format!(
+            "retry: {}",
+            tr("目录同步连接已达上限", "Folder sync connection limit reached")
+        );
+        return send(&mut tx, ERROR, reason.as_bytes()).await;
+    };
+    let mut cfg = crate::rcy::Config::load(key)?;
+    if !cfg.sync_receive {
+        return denied(&mut tx).await;
+    }
     send(&mut tx, READY, rc_proto::extensions::SYNC_READY).await?;
     let mut checked_at = Instant::now();
     loop {
@@ -355,7 +379,10 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
         // Long-lived sessions must notice a revoked receive setting, without
         // a background timer or opening the settings file for every small file.
         if checked_at.elapsed() >= Duration::from_secs(1) {
-            ensure!(crate::rcy::Config::load(key)?.sync_receive, "sync is disabled");
+            cfg = crate::rcy::Config::load(key)?;
+            if !cfg.sync_receive {
+                return denied(&mut tx).await;
+            }
             checked_at = Instant::now();
         }
         let request: Request = serde_json::from_slice(&data)?;
@@ -363,9 +390,10 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
             validate_block_count(*len, hashes.len())?;
         }
         let rt = tokio::runtime::Handle::current();
+        let receiver = cfg.sync_root_dir.clone();
         let (out, input, result) = tokio::task::spawn_blocking(move || {
             let result = crate::term_proc::as_file_user(service, |home| {
-                let root = default_dir(home, None, true)?.join("Sync");
+                let root = config::inbox(home, &receiver, true)?;
                 let _root = Dir::open(&root, true)?;
                 match request {
                     Request::List(rel) => {
@@ -404,7 +432,7 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
             Err(e) => {
                 // Unread DATA may remain after a failed write. Retire just this stream.
                 let reason = if retryable(&e) {
-                    e.to_string()
+                    format!("retry: {e}")
                 } else {
                     format!("permanent: {e}")
                 };
@@ -500,6 +528,7 @@ struct Batch {
     scanned: usize,
     errors: usize,
     last_error: String,
+    retry: Changes,
     pushed: usize,
 }
 
@@ -517,6 +546,7 @@ impl Batch {
 struct Rules {
     local: HashMap<PathBuf, Gitignore>,
     global: Option<Gitignore>,
+    include_hidden: bool,
 }
 
 impl Rules {
@@ -547,7 +577,7 @@ impl Rules {
             self.load(ancestor)?;
         }
         for part in path.strip_prefix(root)? {
-            if part.to_string_lossy().starts_with('.') {
+            if !self.include_hidden && part.to_string_lossy().starts_with('.') {
                 return Ok(true);
             }
             self.load(&parent)?;
@@ -557,7 +587,9 @@ impl Rules {
             {
                 use std::os::windows::fs::MetadataExt;
                 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
-                if fs::symlink_metadata(&parent)?.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0 {
+                if !self.include_hidden
+                    && fs::symlink_metadata(&parent)?.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0
+                {
                     return Ok(true);
                 }
             }
@@ -580,9 +612,12 @@ impl Rules {
 
 impl Folder {
     fn new(root: PathBuf, args: &Args, peer: &iroh::EndpointId, task: &str, key: &Path) -> Result<Self> {
-        let name = config::source(&root)?;
+        let name = config::destination(config::source(&root)?, &args.remote_subdir)?;
+        let cfg = crate::rcy::Config::load(key)?;
+        let inbox = config::inbox(&crate::term_proc::home(false)?, &cfg.sync_root_dir, false)?;
+        config::check_overlap(&root, &inbox)?;
         let filters = config::filters(&root, &args.exclude)?;
-        let cache = SyncIndex::path(key, peer, &root, task);
+        let cache = SyncIndex::path(key, peer, &root, task, &args.remote_subdir);
         let index = SyncIndex::load(&cache).unwrap_or_else(|e| {
             eprintln!("sync: rebuilding {}: {e}", cache.display());
             SyncIndex::default()
@@ -596,6 +631,14 @@ impl Folder {
         })
     }
 
+    fn excluded(&self, path: &Path, is_dir: bool) -> bool {
+        // An ignore negation can only re-include an entry if the full walk
+        // would reach it. Never re-open a pruned subtree via notifications.
+        path.ancestors()
+            .take_while(|p| *p != self.root)
+            .any(|p| self.filters.matched(p, p != path || is_dir).is_ignore())
+    }
+
     fn relative(&self, path: &Path) -> Result<String> {
         let rel = path.strip_prefix(&self.root)?.to_str().context("non UTF-8 path")?;
         let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
@@ -607,7 +650,10 @@ impl Folder {
     fn collect(&mut self, folder: usize, args: &Args, changes: Option<&Changes>, force: bool, batch: &mut Batch) {
         let errors_before = batch.errors;
         let mut paths = BTreeSet::new();
-        let mut rules = Rules::default();
+        let mut rules = Rules {
+            include_hidden: args.include_hidden,
+            ..Default::default()
+        };
         let mut walk: Vec<(PathBuf, usize)> = Vec::new();
         // A rule at the source root needs the normal full walk for this folder only.
         let changes = changes.filter(|paths| paths.get(&self.root) != Some(&true));
@@ -620,7 +666,7 @@ impl Folder {
                     continue;
                 }
                 let depth = path.strip_prefix(&self.root).unwrap().components().count();
-                if depth > 64 {
+                if depth + self.name.matches('/').count() > 64 {
                     continue;
                 }
                 let result = (|| -> Result<()> {
@@ -637,12 +683,7 @@ impl Folder {
                         return Ok(());
                     }
                     Dir::open(path.parent().context("missing parent")?, false)?;
-                    if self
-                        .filters
-                        .matched_path_or_any_parents(path, metadata.is_dir())
-                        .is_ignore()
-                        || rules.ignored(&self.root, path, metadata.is_dir())?
-                    {
+                    if self.excluded(path, metadata.is_dir()) || rules.ignored(&self.root, path, metadata.is_dir())? {
                         return Ok(());
                     }
                     if metadata.is_dir() {
@@ -654,6 +695,9 @@ impl Folder {
                     Ok(())
                 })();
                 if let Err(e) = result {
+                    if e.is::<std::io::Error>() && retryable(&e) {
+                        batch.retry.insert(path.clone(), *subtree);
+                    }
                     batch.error(format!("{}: {e:#}", path.display()));
                 }
             }
@@ -662,18 +706,33 @@ impl Folder {
         }
         let limit = (args.max_files as usize).saturating_sub(batch.scanned);
         'roots: for (root, depth) in walk {
+            // Prune excluded directories before the walker reads their children
+            // (including nested .ignore files). Notifications use the same matcher.
+            let filters = self.filters.clone();
+            let include_hidden = args.include_hidden;
             for item in ignore::WalkBuilder::new(root)
                 .require_git(false)
                 .follow_links(false)
-                .max_depth(Some(64 - depth))
+                .hidden(!args.include_hidden)
+                .filter_entry(move |item| {
+                    item.depth() == 0 || (include_hidden || !item.file_name().to_string_lossy().starts_with('.'))
+                        && !filters
+                            .matched(item.path(), item.file_type().is_some_and(|t| t.is_dir()))
+                            .is_ignore()
+                })
+                .max_depth(Some(64usize.saturating_sub(depth + self.name.matches('/').count())))
                 .build()
             {
                 match item {
-                    Err(e) => batch.error(e),
+                    Err(e) => {
+                        #[cfg(windows)]
+                        if e.io_error().is_some_and(temporary_lock) {
+                            batch.retry.insert(self.root.clone(), true);
+                        }
+                        batch.error(e);
+                    }
                     Ok(item)
-                        if item.file_type().is_some_and(|t| t.is_file())
-                            && ignore_scope(item.path()).is_none()
-                            && !self.filters.matched_path_or_any_parents(item.path(), false).is_ignore() =>
+                        if item.file_type().is_some_and(|t| t.is_file()) && ignore_scope(item.path()).is_none() =>
                     {
                         paths.insert(item.into_path());
                         if paths.len() > limit {
@@ -693,8 +752,9 @@ impl Folder {
             // Do not watch our own state writes if the configuration folder is under a source.
             if src
                 .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("rcy-sync"))
-                && src.parent().and_then(|dir| dir.canonicalize().ok()).as_deref() == self.cache.parent()
+                .is_some_and(|n| n.to_string_lossy().trim_start_matches('.').starts_with("rcy-sync"))
+                && let (Some(parent), Some(cache)) = (src.parent(), self.cache.parent())
+                && (parent == cache || parent.canonicalize().is_ok_and(|p| cache.canonicalize().is_ok_and(|c| c == p)))
             {
                 continue;
             }
@@ -723,6 +783,9 @@ impl Folder {
                 Ok(())
             })();
             if let Err(e) = result {
+                if e.is::<std::io::Error>() && retryable(&e) {
+                    batch.retry.insert(src.clone(), false);
+                }
                 batch.error(format!("{}: {e:#}", src.display()));
             }
         }
@@ -831,7 +894,8 @@ impl Peer {
                 match protocol::read_frame(&mut rx).await? {
                     Some((WAITING, _)) => continue,
                     Some((READY, payload)) if payload == rc_proto::extensions::SYNC_READY => break,
-                    _ => bail!("peer did not admit the sync stream"),
+                    Some((ERROR, reason)) => bail!("{}", String::from_utf8_lossy(&reason)),
+                    _ => bail!("{}", tr("对方未允许同步通道", "Peer did not admit the sync stream")),
                 }
             }
             Ok(Wire {
@@ -908,7 +972,15 @@ impl std::error::Error for SourceChanged {}
 // Older peers send only a message. Treat unclassified I/O errors as transient
 // so a locked or temporarily unavailable destination can recover automatically.
 fn permanent_rejection(reason: &str) -> bool {
+    let reason = reason.strip_prefix("sync rejected: ").unwrap_or(reason);
+    if reason.starts_with("retry: ") {
+        return false;
+    }
     let lower = reason.to_ascii_lowercase();
+    // A v1 host may have tagged a Win32 sharing or lock violation permanent.
+    if lower.contains("(os error 32)") || lower.contains("(os error 33)") {
+        return false;
+    }
     ["permanent:", "permission denied", "access denied", "sync is disabled",
      "invalid file", "unsafe", "symlink", "hard link", "not a regular file",
      "folder required", "folder too deep", "exceeds size limit", "invalid path",
@@ -916,20 +988,35 @@ fn permanent_rejection(reason: &str) -> bool {
         .iter().any(|s| lower.contains(s))
 }
 
+#[cfg(windows)]
+fn temporary_lock(io: &std::io::Error) -> bool {
+    // A pending rename/delete can also return ERROR_ACCESS_DENIED.
+    // Local OS errors are distinct from explicit remote policy denials.
+    matches!(io.raw_os_error(), Some(5 | 32 | 33 | 1224))
+}
+
 fn retryable(error: &anyhow::Error) -> bool {
     if error.is::<FileFailure>() { return false; }
     if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        #[cfg(windows)]
+        if temporary_lock(io) {
+            return true;
+        }
         return !matches!(io.kind(), ErrorKind::PermissionDenied | ErrorKind::InvalidInput
             | ErrorKind::InvalidData | ErrorKind::Unsupported | ErrorKind::IsADirectory);
     }
-    !permanent_rejection(&error.to_string())
+    let reason = error.to_string();
+    !permanent_rejection(&reason)
+        && ![crate::net::CLOSE_NOT_MET, crate::net::CLOSE_DENIED]
+            .into_iter()
+            .any(|code| reason == crate::net::close_text(code))
 }
 
 #[derive(Debug)]
 struct FileFailure;
 impl std::fmt::Display for FileFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("file unavailable")
+        f.write_str(tr("文件不可用", "File unavailable"))
     }
 }
 
@@ -965,6 +1052,16 @@ async fn push_batch(folders: &mut [Folder], batch: &mut Batch, args: &Args, peer
         })
         .buffer_unordered(usize::from(args.concurrency));
     while let Some((job, meta, result)) = work.next().await {
+        {
+            let mut status = pacer.control.status.lock().unwrap();
+            status.completed += 1;
+            if !status.running && (status.completed == status.total || status.completed % 32 == 1) {
+                eprintln!(
+                    "{}/{} · {} · {:.1} KiB/s",
+                    status.completed, status.total, job.rel, status.speed
+                );
+            }
+        }
         if let Err(e) = &result {
             batch.error(format!("{}: {e:#}", job.src.display()));
             if retryable(e) {
@@ -1004,7 +1101,9 @@ struct Control {
 struct Status {
     running: bool,
     watching: bool,
-    last_sync: Option<std::time::SystemTime>,
+    last_sync: Option<String>,
+    completed: usize,
+    total: usize,
     pushed: usize,
     current: String,
     speed: f64,
@@ -1012,7 +1111,42 @@ struct Status {
     error: String,
 }
 
+fn local_time() -> String {
+    #[cfg(windows)]
+    let (year, month, day, hour, minute, second) = unsafe {
+        let t = windows::Win32::System::SystemInformation::GetLocalTime();
+        (t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    };
+    #[cfg(unix)]
+    let (year, month, day, hour, minute, second) = unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        )
+    };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
 impl Control {
+    fn plan(&self, batch: &Batch) {
+        let mut status = self.status.lock().unwrap();
+        status.total = batch.jobs.len();
+        status.completed = 0;
+        if let Some(job) = batch.jobs.first() {
+            status.current.clone_from(&job.rel);
+        }
+        if let Some(ctx) = crate::rcy::LOBBY.get() {
+            ctx.request_repaint();
+        }
+    }
+
     fn progress(&self, path: &str, size: usize) {
         let mut status = self.status.lock().unwrap();
         if status.current != path { status.current = path.to_owned(); }
@@ -1027,7 +1161,7 @@ impl Control {
     fn report(&self, batch: &Batch, ui: Option<&egui::Context>) {
         let mut status = self.status.lock().unwrap();
         if batch.pushed > 0 || (batch.scanned > 0 && batch.errors == 0) {
-            status.last_sync = Some(std::time::SystemTime::now());
+            status.last_sync = Some(local_time());
         }
         status.pushed += batch.pushed;
         status.current.clear();
@@ -1039,7 +1173,7 @@ impl Control {
             String::new()
         };
         drop(status);
-        if let Some(ui) = ui {
+        if let Some(ui) = crate::rcy::LOBBY.get().or(ui) {
             ui.request_repaint();
         }
     }
@@ -1082,10 +1216,23 @@ async fn drive(
 ) -> Result<()> {
     ensure!(!args.device.trim().is_empty(), "device required");
     let args = tokio::task::spawn_blocking(move || -> Result<_> {
+        ensure!(
+            args.remote_subdir.is_empty() || args.folders.len() == 1,
+            "{}",
+            tr(
+                "自定义远端子目录时只能指定一个源目录",
+                "Specify one source for a custom remote subfolder"
+            )
+        );
         let mut names = HashSet::new();
         for path in &mut args.folders {
             *path = std::path::absolute(&*path)?;
-            ensure!(names.insert(config::source(path)?.to_lowercase()), "duplicate destination folder");
+            let name = config::destination(config::source(path)?, &args.remote_subdir)?;
+            ensure!(
+                names.insert(name.to_lowercase()),
+                "{}",
+                tr("目标目录重复", "Duplicate destination folder")
+            );
         }
         Ok(Arc::new(args))
     }).await??;
@@ -1138,7 +1285,19 @@ async fn drive(
             (scan, batch)
         }).await?;
         *folders = scanned;
-        let mut retry = Changes::new();
+        if !batch.jobs.is_empty() {
+            control.plan(&batch);
+            if task.is_empty() {
+                eprintln!(
+                    "{} {} · {} {}",
+                    tr("已扫描", "Scanned"),
+                    batch.scanned,
+                    tr("待同步", "Queued"),
+                    batch.jobs.len()
+                );
+            }
+        }
+        let mut retry = std::mem::take(&mut batch.retry);
         if !batch.jobs.is_empty() {
             if peer.as_ref().is_some_and(|p| p.conn.close_reason().is_some()) {
                 *peer = None;
@@ -1147,13 +1306,18 @@ async fn drive(
                 match Peer::connect(source.node.clone(), id).await {
                     Ok(session) => *peer = Some(session),
                     Err(e) => {
-                        batch.error(format!("connect: {e:#}"));
-                        retry.extend(batch.jobs.drain(..).map(|job| (job.src, false)));
+                        batch.error(format!("{} · {e:#}", tr("连接失败", "Connection failed")));
+                        if retryable(&e) {
+                            retry.extend(batch.jobs.drain(..).map(|job| (job.src, false)));
+                        }
                     }
                 }
             }
             if let Some(session) = peer.as_ref() {
-                retry = push_batch(folders, &mut batch, &args, session, &pacer).await;
+                merge_changes(
+                    &mut retry,
+                    push_batch(folders, &mut batch, &args, session, &pacer).await,
+                );
             }
         }
         let mut save = std::mem::take(folders);
@@ -1164,6 +1328,17 @@ async fn drive(
             (save, batch)
         }).await?;
         control.report(&batch, ui);
+        if task.is_empty() {
+            eprintln!(
+                "{} {} · {} {} · {} {}",
+                tr("已扫描", "Scanned"),
+                batch.scanned,
+                tr("已推送", "Pushed"),
+                batch.pushed,
+                tr("失败", "Failed"),
+                batch.errors
+            );
+        }
         if !args.watch {
             ensure!(batch.errors == 0, "{} sync errors: {}", batch.errors, batch.last_error);
             return Ok(());
@@ -1241,7 +1416,52 @@ pub fn run(args: Args) -> Result<()> {
     execute(args, Source { key: &key, node: client::default_query() }, "", &Arc::new(Control::default()), None)
 }
 
-// No supervisor thread. Only an explicit Start or Sync now owns a runtime.
+/// SceneManager owns the watch plan. A disabled task allocates no runtime,
+/// filesystem watcher or network connection until explicitly synced.
+#[derive(Default)]
+pub(crate) struct Supervisor {
+    planned: Vec<config::Task>,
+    receiver: Option<String>,
+}
+
+impl Supervisor {
+    pub(crate) fn reload(&mut self, key: &Path, node: client::NodeQuery) {
+        let receiver = crate::rcy::Config::load(key).ok().map(|cfg| cfg.sync_root_dir);
+        let restart = receiver != self.receiver;
+        self.receiver = receiver;
+        let tasks = config::load(&config::path(key)).unwrap_or_else(|e| {
+            crate::log!("rcy-sync.json: {e:#}");
+            Vec::new()
+        });
+        let next: Vec<_> = tasks.into_iter().filter(|task| task.enabled).collect();
+        self.planned.retain(|old| {
+            if !restart && next.contains(old) {
+                return true;
+            }
+            task_control(&old.id).stop.notify_one();
+            false
+        });
+        for task in next {
+            if self.planned.contains(&task) {
+                continue;
+            }
+            // A cancelled worker may still be flushing its index. Its Drop
+            // schedules another reload. Never block KVM/SSH waiting on disk.
+            if task_control(&task.id).status.lock().unwrap().running {
+                continue;
+            }
+            let ctx = crate::rcy::LOBBY.get().cloned().unwrap_or_default();
+            if let Err(e) = start_task(key, node.clone(), &task, false, ctx) {
+                task_control(&task.id).status.lock().unwrap().error = format!("{e:#}");
+            }
+            self.planned.push(task);
+        }
+        if let Some(ctx) = crate::rcy::LOBBY.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
 static TASKS: Mutex<Vec<(String, Arc<Control>)>> = Mutex::new(Vec::new());
 
 pub(crate) fn active_sync_count() -> usize {
@@ -1313,6 +1533,7 @@ impl Drop for RunningTask {
         }
         report_scene();
         self.ctx.request_repaint();
+        crate::rcy::manager::reload();
     }
 }
 
@@ -1350,12 +1571,12 @@ fn remove_index(key: &Path, task: &config::Task) -> Result<()> {
     let mut paths = BTreeSet::new();
     if let Some(path) = control.index_path.lock().unwrap().take() { paths.insert(path); }
     if let Ok(peer) = task.device.parse() {
-        paths.insert(SyncIndex::path(key, &peer, &task.local_dir, &task.id));
+        paths.insert(SyncIndex::path(key, &peer, &task.local_dir, &task.id, &task.remote_subdir));
     } else {
         // Legacy tasks allowed aliases. Resolve locally even if the node is offline.
         let store = crate::store::Store::load(&crate::store::devices_path(key))?;
         for device in store.devices {
-            paths.insert(SyncIndex::path(key, &device.id, &task.local_dir, &task.id));
+            paths.insert(SyncIndex::path(key, &device.id, &task.local_dir, &task.id, &task.remote_subdir));
         }
     }
     for path in paths {
@@ -1372,6 +1593,7 @@ fn remove_index(key: &Path, task: &config::Task) -> Result<()> {
 struct TaskPanel {
     key: PathBuf,
     tasks: Vec<config::Task>,
+    stamp: Option<(std::time::SystemTime, u64)>,
     draft: config::Task,
     directory: String,
     excludes: String,
@@ -1391,7 +1613,13 @@ enum Action {
 }
 
 impl TaskPanel {
+    fn stamp(key: &Path) -> Option<(std::time::SystemTime, u64)> {
+        let meta = config::path(key).metadata().ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
     fn load(key: &Path) -> Self {
+        let stamp = Self::stamp(key);
         match config::load(&config::path(key)) {
             Ok(tasks) => {
                 for task in &tasks {
@@ -1401,12 +1629,14 @@ impl TaskPanel {
                 }
                 Self {
                     key: key.into(),
+                    stamp,
                     tasks,
                     ..Self::default()
                 }
             }
             Err(e) => Self {
                 key: key.into(),
+                stamp,
                 load_failed: true,
                 error: format!("{e:#}"),
                 ..Self::default()
@@ -1415,6 +1645,8 @@ impl TaskPanel {
     }
 
     fn apply(&mut self, action: Action, ctx: egui::Context, node: client::NodeQuery) -> Result<()> {
+        ensure!(self.stamp == Self::stamp(&self.key), "{}",
+            tr("配置已变化，请刷新后重试", "Task configuration changed. Refresh and try again"));
         let mut tasks = self.tasks.clone();
         match action {
             Action::Edit(i) => {
@@ -1437,8 +1669,15 @@ impl TaskPanel {
                 task.validate()?;
                 if let Some(id) = &self.editing {
                     let previous = tasks.iter_mut().find(|t| &t.id == id).context("task removed")?;
-                    ensure!(!task_control(id).status.lock().unwrap().running, "{}", tr("请先停止任务", "Stop the task first"));
-                    if previous.local_dir != task.local_dir || previous.device != task.device {
+                    ensure!(
+                        !task_control(id).status.lock().unwrap().running,
+                        "{}",
+                        tr("请先停止任务", "Stop the task first")
+                    );
+                    if previous.local_dir != task.local_dir
+                        || previous.device != task.device
+                        || previous.remote_subdir != task.remote_subdir
+                    {
                         remove_index(&self.key, previous)?;
                     }
                     *previous = task;
@@ -1459,15 +1698,15 @@ impl TaskPanel {
                 tasks[i].validate()?;
                 tasks[i].enabled = true;
                 config::save(&config::path(&self.key), &tasks)?;
-                if let Err(e) = start_task(&self.key, node, &tasks[i], false, ctx) {
-                    config::save(&config::path(&self.key), &self.tasks)?;
-                    return Err(e);
-                }
+                crate::rcy::manager::reload();
             }
             Action::Stop(i) => {
                 tasks[i].enabled = false;
                 config::save(&config::path(&self.key), &tasks)?;
-                task_control(&tasks[i].id).stop.notify_one();
+                if !self.tasks[i].enabled {
+                    task_control(&tasks[i].id).stop.notify_one();
+                }
+                crate::rcy::manager::reload();
             }
             Action::Once(i) => {
                 let control = task_control(&tasks[i].id);
@@ -1478,6 +1717,7 @@ impl TaskPanel {
                 }
             }
         }
+        self.stamp = Self::stamp(&self.key);
         self.tasks = tasks;
         Ok(())
     }
@@ -1490,9 +1730,17 @@ impl TaskPanel {
         self.editing = None;
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, query: impl FnOnce() -> client::NodeQuery,
-            select: impl FnOnce(&mut egui::Ui, &mut String),
-            pick: impl FnOnce(&egui::Ui) -> Picker) {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        query: impl FnOnce() -> client::NodeQuery,
+        select: impl FnOnce(&mut egui::Ui, &mut String),
+        name: impl Fn(&str) -> Option<String>,
+        pick: impl FnOnce(&egui::Ui) -> Picker,
+    ) {
+        if self.stamp != Self::stamp(&self.key) {
+            *self = Self::load(&self.key);
+        }
         if let Some(picker) = self.picker.clone() {
             match picker.lock().unwrap().try_recv() {
                 Ok(paths) => {
@@ -1518,17 +1766,27 @@ impl TaskPanel {
             return;
         }
         ui.weak(tr(
-            "单向推送到远端的 Sync 目录。设置立即保存，监听在退出大厅后停止，删除不会同步。",
-            "One-way push to the remote Sync folder. Changes save immediately. Watching ends on exit. Deletions stay local.",
+            "单向推送到远端的 Sync 目录。启用的监听在大厅启动时自动恢复，删除不会同步。",
+            "One-way push to the remote Sync folder. Enabled tasks resume on lobby startup. Deletions stay local.",
         ));
         let mut action = None;
         for (i, task) in self.tasks.iter().enumerate() {
             let status = task_control(&task.id).status.lock().unwrap().clone();
             ui.push_id(&task.id, |ui| {
                 ui.group(|ui| {
-                    let peer = task.device.parse::<iroh::EndpointId>().map(|id| id.fmt_short().to_string())
-                        .unwrap_or_else(|_| task.device.clone());
-                    ui.strong(format!("{} → {peer}", task.local_dir.display())).on_hover_text(&task.device);
+                    let peer = name(&task.device).unwrap_or_else(|| {
+                        task.device
+                            .parse::<iroh::EndpointId>()
+                            .map(|id| id.fmt_short().to_string())
+                            .unwrap_or_else(|_| task.device.clone())
+                    });
+                    let subdir = if task.remote_subdir.is_empty() {
+                        task.local_dir.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+                    } else {
+                        &task.remote_subdir
+                    };
+                    ui.strong(format!("{} → {peer} / {subdir}", task.local_dir.display()))
+                        .on_hover_text(&task.device);
                     ui.small(format!(
                         "{} KiB/s · {} {} · {} {} s · {} {}",
                         task.kib_per_sec, task.concurrency, tr("并发", "streams"),
@@ -1536,17 +1794,27 @@ impl TaskPanel {
                         tr("排除", "Exclude"), task.excludes.join(", ")
                     ));
                     ui.horizontal_wrapped(|ui| {
-                        if status.running {
+                        if status.running || task.enabled {
                             if ui.button(tr("停止", "Stop")).clicked() { action = Some(Action::Stop(i)); }
-                            ui.label(if status.watching { tr("监听中", "Watching") } else { tr("同步中", "Syncing") });
-                            ui.ctx().request_repaint_after(Duration::from_millis(400));
+                            if status.running {
+                                ui.label(if status.watching {
+                                    tr("监听中", "Watching")
+                                } else {
+                                    tr("同步中", "Syncing")
+                                });
+                                if !status.current.is_empty() {
+                                    ui.ctx().request_repaint_after(Duration::from_millis(400));
+                                }
+                            } else if status.error.is_empty() {
+                                ui.label(tr("正在启动", "Starting"));
+                            }
                         } else if ui.button(tr("启动监听", "Start watching")).clicked() {
                             action = Some(Action::Watch(i));
                         }
                         if ui.add_enabled(!status.running || status.watching, egui::Button::new(tr("立即同步", "Sync now"))).clicked() {
                             action = Some(Action::Once(i));
                         }
-                        ui.add_enabled_ui(!status.running, |ui| {
+                        ui.add_enabled_ui(!status.running && !task.enabled, |ui| {
                             if ui.button(tr("编辑", "Edit")).clicked() { action = Some(Action::Edit(i)); }
                             if ui.button(tr("移除", "Remove")).clicked() { action = Some(Action::Remove(i)); }
                         });
@@ -1554,11 +1822,17 @@ impl TaskPanel {
                     if !status.current.is_empty() {
                         ui.label(format!("{} · {:.1} KiB/s", status.current, status.speed));
                     }
-                    let last = status.last_sync.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|time| {
-                            let secs = time.as_secs();
-                            format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
-                        }).unwrap_or_else(|| "—".to_owned());
+                    if status.total > 0 {
+                        ui.add(
+                            egui::ProgressBar::new(status.completed as f32 / status.total as f32).text(format!(
+                                "{} / {} {}",
+                                status.completed,
+                                status.total,
+                                tr("项已处理", "processed")
+                            )),
+                        );
+                    }
+                    let last = status.last_sync.as_deref().unwrap_or("—");
                     ui.small(format!("{} {last} · {} {}", tr("上次同步", "Last sync"), status.pushed,
                         tr("个文件已推送", "files pushed")));
                     if !status.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, status.error); }
@@ -1578,6 +1852,11 @@ impl TaskPanel {
                     ui.add(egui::TextEdit::singleline(&mut self.directory).desired_width(f32::INFINITY)
                         .hint_text(tr("本地绝对路径", "Absolute folder path")));
                 });
+                ui.add(egui::TextEdit::singleline(&mut self.draft.remote_subdir).desired_width(f32::INFINITY)
+                    .hint_text(tr("远端子目录，如 work/notes，留空沿用本地目录名",
+                        "Remote subfolder, e.g. work/notes. Leave blank for local folder name")));
+                ui.checkbox(&mut self.draft.include_hidden,
+                    tr("包含隐藏文件（可能包含 .env 等敏感文件）", "Include hidden files (may include secrets such as .env)"));
                 ui.add(egui::TextEdit::multiline(&mut self.excludes).desired_rows(2)
                     .hint_text(tr("排除规则，每行一条", "Exclude patterns, one per line")));
                 ui.horizontal_wrapped(|ui| {
@@ -1599,13 +1878,18 @@ impl TaskPanel {
     }
 }
 
-pub fn panel(ui: &mut egui::Ui, key: &Path, query: impl FnOnce() -> client::NodeQuery,
-             select: impl FnOnce(&mut egui::Ui, &mut String),
-             pick: impl FnOnce(&egui::Ui) -> Picker) {
+pub fn panel(
+    ui: &mut egui::Ui,
+    key: &Path,
+    query: impl FnOnce() -> client::NodeQuery,
+    select: impl FnOnce(&mut egui::Ui, &mut String),
+    name: impl Fn(&str) -> Option<String>,
+    pick: impl FnOnce(&egui::Ui) -> Picker,
+) {
     ui.collapsing(tr("目录同步任务", "Folder sync tasks"), |ui| {
         let id = ui.id().with(("folder_sync_tasks", key));
         let mut state = ui.data_mut(|d| d.get_temp::<TaskPanel>(id)).unwrap_or_else(|| TaskPanel::load(key));
-        state.show(ui, query, select, pick);
+        state.show(ui, query, select, name, pick);
         ui.data_mut(|d| d.insert_temp(id, state));
     });
 }
@@ -1631,8 +1915,11 @@ mod tests {
         Ok(())
     }
 
+    static SCENE_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn sync_scene_tracks_workers_and_independent_host_sessions() -> Result<()> {
+        let _test = SCENE_TEST.lock().unwrap();
         use crate::rcy::{Scene, SceneGuard, scene_active};
         let ctx = egui::Context::default();
         let first = RunningTask::begin("watch", true, ctx.clone())?;
@@ -1670,6 +1957,114 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn supervisor_restores_only_enabled_tasks_and_stop_persists() -> Result<()> {
+        let _test = SCENE_TEST.lock().unwrap();
+        let profile = TestDir::new()?;
+        let source = TestDir::new()?;
+        let key = profile.0.join("device.key");
+        let node: client::NodeQuery = Arc::new(|_| Ok(String::new()));
+        let mut task = config::Task {
+            id: "restored".into(),
+            device: "peer".into(),
+            local_dir: source.0.clone(),
+            ..Default::default()
+        };
+        let mut supervisor = Supervisor::default();
+        config::save(&config::path(&key), &[task.clone()])?;
+        supervisor.reload(&key, node.clone());
+        assert!(supervisor.planned.is_empty());
+        let stamp = TaskPanel::stamp(&key);
+        task.enabled = true;
+        config::save(&config::path(&key), &[task])?;
+        assert_ne!(stamp, TaskPanel::stamp(&key));
+        supervisor.reload(&key, node.clone());
+        let control = task_control("restored");
+        assert!(control.status.lock().unwrap().running);
+        supervisor.reload(&key, node.clone());
+        assert!(Arc::ptr_eq(&control, &task_control("restored")));
+        let mut panel = TaskPanel::load(&key);
+        panel.apply(Action::Stop(0), egui::Context::default(), node.clone())?;
+        assert!(!config::load(&config::path(&key))?[0].enabled);
+        supervisor.reload(&key, node);
+        assert!(supervisor.planned.is_empty());
+        control.worker.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(!control.status.lock().unwrap().running);
+        TASKS.lock().unwrap().retain(|(id, _)| id != "restored");
+        Ok(())
+    }
+
+    #[test]
+    fn transient_os_errors_do_not_override_explicit_policy() {
+        assert!(!permanent_rejection("permanent: Access denied (os error 32)"));
+        assert!(!permanent_rejection("retry: Permission denied (os error 5)"));
+        assert!(retryable(&anyhow::anyhow!("sync rejected: retry: Access denied")));
+        assert!(permanent_rejection("permanent: access denied"));
+        assert!(permanent_rejection("sync is disabled"));
+        assert!(!retryable(&anyhow::anyhow!(crate::net::close_text(
+            crate::net::CLOSE_DENIED
+        ))));
+        assert!(retryable(&anyhow::anyhow!(crate::net::close_text(
+            crate::net::CLOSE_LOCKED
+        ))));
+        #[cfg(windows)]
+        for code in [5, 32, 33, 1224] {
+            assert!(retryable(&std::io::Error::from_raw_os_error(code).into()));
+        }
+    }
+
+    #[test]
+    fn hidden_and_pruned_subtrees_match_between_scan_and_notification() -> Result<()> {
+        let dir = TestDir::new()?;
+        let (mut folder, mut args) = test_folder(&dir.0)?;
+        let peer = iroh::SecretKey::generate().public();
+        args.remote_subdir = "project/test".into();
+        args.exclude = vec![
+            "node_modules/".into(),
+            "!node_modules/file".into(),
+            "target/".into(),
+            ".git/".into(),
+        ];
+        let mut events = Changes::new();
+        for name in [
+            ".env",
+            ".vscode/file",
+            ".github/actions",
+            "target/big",
+            ".git/objects/a",
+            "node_modules/file",
+        ] {
+            let path = dir.0.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(&path, "test")?;
+            events.insert(path, false);
+        }
+        folder.filters = config::filters(&dir.0, &args.exclude)?;
+        let mut batch = Batch::default();
+        folder.collect(0, &args, None, false, &mut batch);
+        assert!(batch.jobs.is_empty());
+        args.include_hidden = true;
+        let mut folder = Folder::new(dir.0.clone(), &args, &peer, "test", &dir.0.join("device.key"))?;
+        for changes in [None, Some(&events)] {
+            let mut batch = Batch::default();
+            folder.collect(0, &args, changes, false, &mut batch);
+            assert_eq!(batch.errors, 0);
+            let rel: Vec<_> = batch.jobs.iter().map(|job| job.rel.as_str()).collect();
+            assert_eq!(
+                rel,
+                [
+                    "project/test/.env",
+                    "project/test/.github/actions",
+                    "project/test/.vscode/file"
+                ]
+            );
+            let control = Control::default();
+            control.plan(&batch);
+            assert_eq!(control.status.lock().unwrap().total, 3);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1937,8 +2332,9 @@ mod tests {
         };
         let key = a.0.join("device.key");
         let other = b.0.join("device.key");
-        let first = SyncIndex::path(&key, &peer, &task.local_dir, &task.id);
-        let second = SyncIndex::path(&other, &peer, &task.local_dir, &task.id);
+        let first = SyncIndex::path(&key, &peer, &task.local_dir, &task.id, "");
+        let second = SyncIndex::path(&other, &peer, &task.local_dir, &task.id, "");
+        assert_ne!(first, SyncIndex::path(&key, &peer, &task.local_dir, &task.id, "other"));
         fs::write(&first, b"test")?;
         fs::write(&second, b"test")?;
         remove_index(&key, &task)?;

@@ -25,8 +25,14 @@ pub(super) struct SyncIndex {
 }
 
 impl SyncIndex {
-    pub fn path(profile: &Path, peer: &iroh::EndpointId, root: &Path, task: &str) -> PathBuf {
-        let key = format!("{peer}\0{}\0{task}", root.display());
+    pub fn path(profile: &Path, peer: &iroh::EndpointId, root: &Path, task: &str, subdir: &str) -> PathBuf {
+        let mut key = format!("{peer}\0{}\0{task}", root.display());
+        // Preserve existing caches for the default destination. Otherwise
+        // nested targets can alias old relative keys with different content.
+        if !subdir.is_empty() {
+            key.push('\0');
+            key.push_str(subdir);
+        }
         let hash = u128::from_be_bytes(digest(key.as_bytes())[..16].try_into().unwrap());
         config::path(profile).with_file_name(format!("rcy-sync-index-{hash:032x}.json"))
     }
