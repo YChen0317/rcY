@@ -39,6 +39,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Test release workflows without credentials
+        run: |
+          if ! /usr/bin/python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y python3-yaml
+          fi
+          /usr/bin/python3 -I .github/scripts/test-release.py
       - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
       - run: cargo test --locked -p rc-proto --test crate_dag
       - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
@@ -60,7 +66,7 @@ jobs:
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
@@ -103,7 +109,7 @@ jobs:
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
@@ -164,7 +170,10 @@ jobs:
             if ! git cat-file -e "$BASE^{tree}" 2>/dev/null; then
               # A force push may remove the old commit. Verify Android conservatively.
               android=true
-            elif git diff --quiet --no-renames "$BASE" "$HEAD" -- crates/rc-mobile/ crates/rc-android/ apps/rc-android/; then
+            # rc-mobile links the relay library, shared Rust crates and workspace patches.
+            elif git diff --quiet --no-renames "$BASE" "$HEAD" -- \
+              apps/rc-android/ apps/rc-relay/ crates/ vendor/ .cargo/ Cargo.toml Cargo.lock \
+              .github/workflows/rcy-ci.yml .github/workflows/release.yml; then
               android=false
             else
               status=$?
