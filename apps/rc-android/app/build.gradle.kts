@@ -40,7 +40,8 @@ val appVersionName = System.getenv("RC_BUILD_VERSION")
         .first { it.substringBefore('=').trim() == "version" }
         .substringAfter('=').trim().removeSurrounding("\"")
 
-// 1.3.7-rc.1 -> 100300701, 1.3.7-rc.2 -> 100300702, 1.3.7 -> 100300799 (matches publish-release.mjs).
+// The manifest generator reads the same offset from gradle.properties.
+val versionCodeBase = providers.gradleProperty("rcyVersionCodeBase").get().toInt()
 val appVersionCode = appVersionName.substringBefore('+').let { v ->
     val core = v.substringBefore('-').split('.').map { it.toIntOrNull() ?: 0 }
     val base = core.getOrElse(0) { 0 } * 1_000_000 + core.getOrElse(1) { 0 } * 1_000 + core.getOrElse(2) { 0 }
@@ -50,7 +51,7 @@ val appVersionCode = appVersionName.substringBefore('+').let { v ->
         (Regex("""(\d+)$""").find(v.substringAfter('-'))?.groupValues?.get(1)?.toIntOrNull() ?: 1)
             .coerceIn(1, 98)
     }
-    (base * 100 + stage).coerceAtLeast(1)
+    versionCodeBase + base * 100 + stage
 }
 
 // RC_UPDATE_URL can override the fork manifest with a comma-separated list for local tests.

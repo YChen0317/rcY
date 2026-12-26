@@ -41,6 +41,10 @@ class ReleaseTests(unittest.TestCase):
         scripts = self.root / ".github/scripts"
         scripts.mkdir(parents=True)
         shutil.copy(HERE / "publish-release.mjs", scripts)
+        self.properties = self.root / "apps/rc-android/gradle.properties"
+        self.properties.parent.mkdir(parents=True)
+        # Historical 1.4.0 fixtures predate the fork's version-code offset.
+        self.properties.write_text("rcyVersionCodeBase=0\n")
         self.output = self.root / "outputs"
         self.set_version("1.4.0-rc.1")
 
@@ -172,6 +176,16 @@ class ReleaseTests(unittest.TestCase):
     def test_stable_version(self):
         self.set_version("1.4.0")
         self.check_bundle(self.make_android_bundle("v1.4.0", 100400099))
+
+    def test_rcy_renumbering_preserves_upgrade_order(self):
+        shutil.copy(HERE.parents[1] / "apps/rc-android/gradle.properties", self.properties)
+        self.set_version("0.1.1")
+        self.check_bundle(self.make_android_bundle("v0.1.1", 100500199))
+        script = HERE.parents[1] / "apps/remote-control/macos/bundle-info.sh"
+        info = plistlib.loads(subprocess.check_output(["bash", script, self.version]))
+        self.assertEqual(info["CFBundleShortVersionString"], self.version)
+        self.assertEqual(info["RCYFullVersion"], self.version)
+        self.assertEqual(info["CFBundleVersion"], "2.1.1")
 
     def test_macos_candidate_and_stable_bundle_metadata(self):
         script = HERE.parents[1] / "apps/remote-control/macos/bundle-info.sh"

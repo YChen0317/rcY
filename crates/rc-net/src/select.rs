@@ -856,13 +856,13 @@ mod tests {
 
     #[test]
     fn quic_multipath_hot_migrates_from_overlay_to_physical_lan_on_same_connection() {
-        use super::{EgressKind, Prefer};
+        use super::{EgressKind, PathSelection, PathSelectionContext, PathSelector, Prefer};
         use iroh::{
             Endpoint, EndpointAddr, TransportAddr,
             endpoint::{RelayMode, presets},
         };
         use std::{
-            sync::Arc,
+            sync::{Arc, atomic::{AtomicBool, Ordering}},
             time::{Duration, Instant},
         };
 
@@ -886,7 +886,24 @@ mod tests {
             let overlay_addr = sockets.iter().copied().find(|a| a.is_ipv4()).unwrap();
             let lan_addr = sockets.iter().copied().find(|a| a.is_ipv6()).unwrap();
 
-            let selector = Arc::new(Prefer::with_classifier(
+            // iroh can learn both loopback addresses through QUIC NAT
+            // traversal before the first ping. Keep the initial route until
+            // we explicitly announce the LAN candidate in the second step.
+            #[derive(Debug)]
+            struct TestRoutes {
+                prefer: Prefer,
+                discovered: AtomicBool,
+            }
+            impl PathSelector for TestRoutes {
+                fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+                    if ctx.current().is_some() && !self.discovered.load(Ordering::Relaxed) {
+                        return PathSelection::none();
+                    }
+                    self.prefer.select(ctx)
+                }
+            }
+
+            let prefer = Prefer::with_classifier(
                 |_| false,
                 move |addr| {
                     if addr == lan_addr {
@@ -897,7 +914,8 @@ mod tests {
                         EgressKind::Other
                     }
                 },
-            ));
+            );
+            let selector = Arc::new(TestRoutes { prefer, discovered: AtomicBool::new(false) });
             let client = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
                 .clear_ip_transports()
@@ -905,7 +923,7 @@ mod tests {
                 .unwrap()
                 .bind_addr("[::1]:0")
                 .unwrap()
-                .path_selector(selector)
+                .path_selector(selector.clone())
                 .bind()
                 .await
                 .unwrap();
@@ -943,6 +961,7 @@ mod tests {
             assert_eq!(selected_ip(&conn), Some(overlay_addr));
 
             // 2. Trigger seamless multipath hot migration to the verified physical LAN address.
+            selector.discovered.store(true, Ordering::Relaxed);
             client.try_direct_addr(host_id, lan_addr);
             let deadline = Instant::now() + Duration::from_secs(5);
             while selected_ip(&conn) != Some(lan_addr) {
