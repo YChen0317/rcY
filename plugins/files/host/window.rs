@@ -116,6 +116,7 @@ struct Browser {
     local: Pane,
     remote: Pane,
     queue: Queue,
+    queue_idle: bool,
     picker: Option<card_files::PickResult>,
 }
 
@@ -141,6 +142,7 @@ impl Browser {
                 },
             ),
             queue: Queue::default(),
+            queue_idle: true,
             picker: None,
         }
     }
@@ -165,7 +167,8 @@ impl Browser {
         self.queue.update(ctx, &self.worker, &mut self.local, &mut self.remote);
         // Coalesce destination refreshes for batches. A user may have
         // navigated elsewhere while the copy was in flight.
-        if self.queue.idle() {
+        self.queue_idle = self.queue.idle();
+        if self.queue_idle {
             for pane in [&mut self.local, &mut self.remote] {
                 if pane.can_refresh() {
                     pane.dirty = false;
@@ -192,7 +195,7 @@ impl Browser {
                     .max_rect(rect)
                     .layout(Layout::top_down(Align::Min)),
             );
-            child.shrink_clip_rect(rect);
+            child.shrink_clip_rect(rect.expand(gap / 2.));
             child.spacing_mut().item_spacing = vec2(6., 6.);
             child
         };
@@ -260,7 +263,8 @@ impl host::LobbyApp for Browser {
         window_color()
     }
     fn bg_ambient(&self) -> host::BgAmbient {
-        window_background(|| false)
+        // Background-only frames reuse the most recent UI state.
+        window_background(|| self.queue_idle)
     }
     fn on_focus_lost(&mut self) {}
     fn exit_requested(&self) -> bool {
@@ -281,6 +285,25 @@ impl host::LobbyApp for Browser {
         if self.exit_requested() {
             return;
         }
+        // Apply the lobby snapshot on the UI thread, between frames. The
+        // macOS host already sampled the background for this frame.
+        let mut changed = false;
+        if let Some((mode, axes)) = self.worker.bridge.take_appearance() {
+            if theme::set_pref(mode) {
+                host::refresh_frame();
+                changed = true;
+            }
+            changed |= theme::set_axes(axes);
+        }
+        let mode = if theme::light() {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        };
+        if changed || ui.ctx().theme() != mode {
+            apply_theme(ui.ctx());
+            ui.ctx().request_repaint();
+        }
         self.update(ui.ctx());
         egui::Panel::top("chrome-title")
             .resizable(false)
@@ -294,12 +317,14 @@ impl host::LobbyApp for Browser {
     }
 }
 
-fn card() -> Frame {
-    Frame::new()
-        .fill(pal().card)
-        .stroke(Stroke::new(1., pal().stroke))
-        .corner_radius(12)
-        .inner_margin(10)
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    group(ui, |ui| {
+        Frame::NONE.inner_margin(11).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.shrink_clip_rect(ui.max_rect().expand(4.));
+            add(ui);
+        });
+    });
 }
 
 /// Fixed-width cells share a baseline and never expand into another column.

@@ -157,8 +157,7 @@ impl Queue {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) {
-        card().show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
+        card(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(6., 4.);
             let active = self.items.iter().any(|t| !t.state.finished());
             let done = self.items.iter().filter(|t| matches!(t.state, State::Done)).count();
@@ -260,11 +259,19 @@ impl Queue {
                                         cell(ui, tr("正在取消", "Cancelling"), status, pal().text2);
                                     } else if total > 0 {
                                         bytes = Some(total);
-                                        ui.add(
-                                            egui::ProgressBar::new((sent as f32 / total as f32).min(1.))
-                                                .desired_width(status)
-                                                .show_percentage(),
-                                        )
+                                        let fraction = (sent as f64 / total as f64).min(1.);
+                                        ui.scope(|ui| {
+                                            ui.visuals_mut().extreme_bg_color = w_accent_tint2();
+                                            ui.add(
+                                                egui::ProgressBar::new(fraction as f32)
+                                                    .fill(pal().btn_primary)
+                                                    .desired_height(6.)
+                                                    .desired_width(status - 48.),
+                                            );
+                                            let percent = format!("{}%", (fraction * 100.) as u32);
+                                            cell(ui, &percent, 42., w_accent_text());
+                                        })
+                                        .response
                                         .on_hover_text(format!(
                                             "{} / {}",
                                             protocol::size_text(sent),
@@ -290,7 +297,17 @@ impl Queue {
                                     cell(ui, &text, status, pal().danger)
                                         .interact(Sense::click())
                                         .context_menu(|ui| {
-                                            if ui.button(tr("复制详情", "Copy details")).clicked() {
+                                            ui.set_width(160.);
+                                            if menu_item(
+                                                ui,
+                                                Some(ic::COPY),
+                                                tr("复制详情", "Copy details"),
+                                                None,
+                                                false,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
                                                 ui.ctx().copy_text(err.clone());
                                                 ui.close();
                                             }

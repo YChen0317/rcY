@@ -245,22 +245,32 @@ impl Pane {
                 Layout::right_to_left(Align::Center)
             };
             ui.with_layout(layout, |ui| {
-                let g = one_line(ui, &self.name, bold(20.), pal().text, ui.available_width() - 76.);
-                let (rect, response) = ui.allocate_exact_size(g.size(), Sense::hover());
-                ui.painter().galley(rect.min, g, pal().text);
+                let c = pal();
+                let (avatar, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
+                ui.painter()
+                    .rect(avatar, 10., c.av_tint, Stroke::new(1., c.av_ring), StrokeKind::Inside);
+                glyph(ui.painter(), avatar.center(), ic::DESKTOP, 17., c.av_fg);
+                ui.add_space(4.);
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
+                let name = one_line(ui, &self.name, bold(16.), c.text, rect.width());
+                let x = if local {
+                    rect.left()
+                } else {
+                    rect.right() - name.size().x
+                };
+                ui.painter()
+                    .galley(pos2(x, rect.center().y - 9. - name.size().y / 2.), name, c.text);
+                let (at, align) = if local {
+                    (rect.left_center(), Align2::LEFT_CENTER)
+                } else {
+                    (rect.right_center(), Align2::RIGHT_CENTER)
+                };
+                ui.painter()
+                    .text(at + vec2(0., 11.), align, self.side.label(), font(12.), c.text2);
                 response.on_hover_text(match peer {
                     Some(id) => format!("{} ({})", self.name, id.fmt_short()),
                     None => self.name.clone(),
                 });
-                let (color, fill) = if local {
-                    (pal().text2, pal().fill)
-                } else {
-                    (pal().green, pal().green_tint)
-                };
-                let text = ui.painter().layout_no_wrap(self.side.label().into(), font(12.), color);
-                let (badge, _) = ui.allocate_exact_size(text.size() + vec2(14., 6.), Sense::hover());
-                ui.painter().rect_filled(badge, 5., fill);
-                ui.painter().galley(badge.min + vec2(7., 3.), text, color);
             });
             send
         })
@@ -274,8 +284,7 @@ impl Pane {
         picker: Option<&mut Option<card_files::PickResult>>,
     ) {
         let mut action = None;
-        card().show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
+        card(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4., 4.);
             if self.job.is_some() || !self.message.is_empty() {
                 self.status(ui, &mut action);
@@ -306,7 +315,8 @@ impl Pane {
         ui.horizontal(|ui| {
             if self.job.is_some() {
                 let reading = self.retry.is_some();
-                ui.spinner();
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                spin(ui, rect.center(), 6., 2., w_accent());
                 ui.label(if reading {
                     tr("读取目录中…", "Loading…")
                 } else {
@@ -387,10 +397,12 @@ impl Pane {
                 *action = Some(Action::List(self.address.clone()));
             }
             let menu = icon_button(ui, ic::CHEVRON_DOWN, 26., 14., tr("常用目录", "Locations"), false);
-            egui::Popup::menu(&menu).show(|ui| {
+            egui::Popup::menu(&menu).width(230.).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
                 let mut jump = |ui: &mut egui::Ui, label: &str, path: &str| {
-                    if ui
-                        .add(egui::Button::new(label).truncate())
+                    let text = one_line(ui, label, font(13.5), pal().text, ui.available_width() - 50.);
+                    let short = text.rows.first().map(|r| r.text()).unwrap_or_default();
+                    if menu_item(ui, Some(ic::FOLDER), &short, None, false, false)
                         .on_hover_text(path)
                         .clicked()
                     {
@@ -407,7 +419,7 @@ impl Pane {
                     jump(ui, label, dir);
                 }
                 if self.parent().is_some() || self.listing.as_ref().is_some_and(|l| !l.drives.is_empty()) {
-                    ui.separator();
+                    menu_sep(ui);
                     egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
                         if let Some(list) = &self.listing {
                             for drive in &list.drives {
@@ -482,12 +494,14 @@ impl Pane {
             if let Some(picker) = picker {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let more = icon_button(ui, ic::MORE, 28., 18., tr("更多操作", "More actions"), false);
-                    egui::Popup::menu(&more).show(|ui| {
+                    egui::Popup::menu(&more).width(200.).show(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
                         for (folder, label) in [
                             (false, tr("上传文件…", "Upload files…")),
                             (true, tr("上传文件夹…", "Upload folder…")),
                         ] {
-                            if ui.button(label).clicked() {
+                            let icon = if folder { ic::FOLDER } else { ic::FILE };
+                            if menu_item(ui, Some(icon), label, None, false, false).clicked() {
                                 *picker = Some(card_files::start_picker(ui, folder));
                                 ui.close();
                             }
@@ -495,19 +509,22 @@ impl Pane {
                         if self.selected.len() == 1
                             && let Some(name) = self.selected.first()
                         {
-                            ui.separator();
+                            menu_sep(ui);
                             if !extended {
                                 ui.weak(tr(
                                     "对端版本不支持删除或重命名",
                                     "Peer does not support delete or rename",
                                 ));
-                            } else if ui.button(tr("重命名…", "Rename…")).clicked() {
+                            } else if menu_item(ui, Some(ic::RENAME), tr("重命名…", "Rename…"), None, false, false)
+                                .clicked()
+                            {
                                 self.confirm = Some(Request::Rename {
                                     name: name.clone(),
                                     to: name.clone(),
                                 });
                                 ui.close();
-                            } else if ui.button(tr("删除…", "Delete…")).clicked() {
+                            } else if menu_item(ui, Some(ic::DEL), tr("删除…", "Delete…"), None, false, true).clicked()
+                            {
                                 self.confirm = Some(Request::Delete(name.clone()));
                                 ui.close();
                             }
@@ -598,11 +615,7 @@ impl Pane {
         ui.horizontal(|ui| {
             let mut all = !rows.is_empty() && self.selected.len() == rows.len();
             let partial = !all && !self.selected.is_empty();
-            if ui
-                .add_enabled(
-                    !rows.is_empty(),
-                    egui::Checkbox::without_text(&mut all).indeterminate(partial),
-                )
+            if checkbox(ui, &mut all, partial, !rows.is_empty())
                 .on_hover_text(tr("全选当前列表", "Select all visible items"))
                 .changed()
             {
@@ -656,20 +669,21 @@ impl Pane {
                 .min_scrolled_height(26.)
                 .auto_shrink([false, false])
                 .show_rows(ui, 30., rows.len(), |ui, range| {
+                    let layout = Layout::left_to_right(Align::Center);
                     for entry in &rows[range] {
-                        ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(vec2(width, 30.), layout, |ui| {
                             let mut selected = self.selected.contains(&entry.name);
-                            let check = ui
-                                .add(egui::Checkbox::without_text(&mut selected))
-                                .on_hover_text(&entry.name);
+                            if selected {
+                                ui.painter().rect_filled(ui.max_rect(), 8., w_accent_tint());
+                            }
+                            let check = checkbox(ui, &mut selected, false, true).on_hover_text(&entry.name);
                             let (rect, response) = ui.allocate_exact_size(vec2(name_width, 30.), Sense::click());
                             let response = response.on_hover_text(&entry.name);
-                            if selected || response.hovered() {
-                                let fill = if selected { pal().av_tint } else { pal().fill_hover };
-                                ui.painter().rect_filled(rect, 6., fill);
+                            if !selected && response.hovered() {
+                                ui.painter().rect_filled(rect, 8., w_row_hover());
                             }
                             let (icon, color) = if entry.directory {
-                                (ic::FOLDER, pal().amber_text)
+                                (ic::FOLDER, w_accent_text())
                             } else {
                                 (ic::FILE, pal().text2)
                             };
@@ -703,7 +717,11 @@ impl Pane {
                             cell(ui, &modified(entry.modified), modified_width, pal().text2);
                             cell(ui, kind(entry), type_width, pal().text2);
                             if entry.directory {
-                                let open = ui.add_sized([size_width, 26.], egui::Link::new(tr("打开", "Open")));
+                                let open = Btn::new(tr("打开", "Open"))
+                                    .look(Look::Link)
+                                    .min_width(size_width)
+                                    .height(26.)
+                                    .show(ui);
                                 if open.clicked() || response.double_clicked() {
                                     let path = if self.side == Side::Local {
                                         Path::new(&self.dir).join(&entry.name).display().to_string()
@@ -748,6 +766,27 @@ impl Pane {
             self.sort();
         }
     }
+}
+
+fn checkbox(ui: &mut egui::Ui, checked: &mut bool, partial: bool, enabled: bool) -> egui::Response {
+    ui.scope(|ui| {
+        let c = pal();
+        let w = &mut ui.visuals_mut().widgets;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            state.corner_radius = CornerRadius::same(4);
+            if *checked || partial {
+                state.bg_fill = c.btn_primary;
+                state.fg_stroke = Stroke::new(1.75, c.on_accent);
+            } else {
+                state.bg_fill = c.field;
+                state.bg_stroke = Stroke::new(1., c.text3);
+            }
+        }
+        w.hovered.bg_stroke = Stroke::new(1., c.accent);
+        w.active.bg_stroke = Stroke::new(1.5, c.accent);
+        ui.add_enabled(enabled, egui::Checkbox::without_text(checked).indeterminate(partial))
+    })
+    .inner
 }
 
 #[cfg(test)]
