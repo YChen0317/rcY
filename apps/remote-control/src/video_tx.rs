@@ -12,7 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, VarInt};
 use rc_stream::{
     fec::{FrameEncoder, ShardLayout},
     ledger::{ByteLedger, DeliverySample, PathSignal, RtxOnce, VideoGrant},
@@ -378,6 +378,19 @@ impl State {
         self.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES)
     }
 
+    fn retry_recovery(&mut self, key: (u32, u32), stop_after_finish: Option<VarInt>) -> bool {
+        // The viewer uses read_exact and can drop its stream before consuming
+        // FIN. Its STOP_SENDING(0) can beat KeyReady. Keep the same
+        // frame pending: only KeyReady opens the gate, and a truncated body
+        // makes the viewer request a new epoch.
+        if self.recovery_sent != Some(key) || stop_after_finish == Some(0u32.into()) {
+            return false;
+        }
+        self.recovery_sent = None;
+        self.recovery_abort = None;
+        true
+    }
+
     fn on_key_ready(&mut self, epoch: u32, frame: u32, now: Instant) {
         if self.recovery_sent != Some((epoch, frame)) { return; }
         self.recovery_acked_epoch = epoch;
@@ -640,6 +653,11 @@ impl VideoTx {
         let recovery_target = {
             let mut s = self.st.lock().unwrap();
             if is_key && s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
+                // A rejected header leaves the viewer without an epoch to restart.
+                if body.is_empty() || payload_len > rc_viewer::video_rx::MAX_KEYFRAME_BYTES as usize {
+                    self.want_key.store(true, Ordering::Release);
+                    return SubmitOutcome::Rejected;
+                }
                 let f = s.frame;
                 s.frame = s.frame.wrapping_add(1);
                 s.clean_ack = None;
@@ -677,7 +695,7 @@ impl VideoTx {
             let st = self.st.clone();
             let want_key = self.want_key.clone();
             let handle = self.rt.spawn(async move {
-                let mut ok = false;
+                let mut stop_after_finish = None;
                 if output.permits(generation)
                     && let Ok(mut send) = conn.open_uni().await
                 {
@@ -685,18 +703,17 @@ impl VideoTx {
                     if output.permits(generation)
                         && send.write_all(&payload).await.is_ok()
                         && send.finish().is_ok()
-                        && matches!(send.stopped().await, Ok(None))
                     {
-                        ok = true;
+                        match send.stopped().await {
+                            Ok(None) => return,
+                            Ok(reason) => stop_after_finish = reason,
+                            Err(_) => {}
+                        }
                     }
                 }
-                if !ok {
-                    let mut s = st.lock().unwrap();
-                    if s.recovery_sent == Some((epoch, f)) {
-                        s.recovery_sent = None;
-                        s.recovery_abort = None;
-                        want_key.store(true, Ordering::Release);
-                    }
+                let mut s = st.lock().unwrap();
+                if s.retry_recovery((epoch, f), stop_after_finish) {
+                    want_key.store(true, Ordering::Release);
                 }
             }).abort_handle();
             let mut s = self.st.lock().unwrap();
@@ -1118,6 +1135,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_stop_after_exact_read_keeps_the_decoded_frame_eligible() {
+        let now = Instant::now();
+        let mut s = active_state(now, 8_000_000);
+        s.recovery_epoch = 1;
+        s.recovery_sent = Some((1, 4));
+        assert!(!s.retry_recovery((1, 4), Some(0u32.into())));
+        assert_eq!(s.recovery_sent, Some((1, 4)));
+        assert_eq!(s.recovery_acked_epoch, 0);
+        s.on_key_ready(1, 4, now);
+        assert_eq!(s.recovery_acked_epoch, 1);
+        assert_eq!(s.recovery_sent, None);
+
+        s.recovery_epoch = 2;
+        s.recovery_sent = Some((2, 5));
+        assert!(!s.retry_recovery((1, 4), None));
+        assert!(s.retry_recovery((2, 5), None)); // write failed before finish
+        s.recovery_sent = Some((2, 6));
+        assert!(s.retry_recovery((2, 6), Some(1u32.into())));
+        assert_eq!(s.recovery_sent, None);
+        assert_eq!(s.recovery_acked_epoch, 1);
+    }
+
+    #[test]
     fn issue18_decoded_key_does_not_freeze_video_while_repaying_its_bytes() {
         let start = Instant::now();
         let slot = Duration::from_secs_f64(1.0 / 60.0);
@@ -1353,6 +1393,8 @@ mod tests {
         tx.on_need_key(1);
         assert!(want_key.load(Ordering::Acquire));
         assert!(!tx.key_frame_queued());
+        assert!(matches!(tx.submit(generation, hdr, &[], 1024, 0, 0), SubmitOutcome::Rejected));
+        assert!(!tx.key_frame_queued());
         // Must work from an OS thread outside any Tokio runtime (the real 'capture' thread).
         let tx_cap = tx.clone();
         let SubmitOutcome::Accepted(f1) = std::thread::spawn(move || {
@@ -1373,6 +1415,18 @@ mod tests {
         };
         assert!(tx.st.lock().unwrap().recovery_sent.is_none());
         assert!(matches!(tx.plan(), Plan::Encode { .. }));
+
+        // A truncated body triggers RestartEpoch at the viewer. The next
+        // NeedKey must supersede the stopped stream even without KeyReady.
+        tx.on_need_key(2);
+        let SubmitOutcome::Accepted(f2) = tx.submit(generation, hdr, &[3; 64], 1024, 0, 0) else { panic!() };
+        assert!(!tx.st.lock().unwrap().retry_recovery((2, f2), Some(0u32.into())));
+        assert!(matches!(tx.plan(), Plan::Skip));
+        tx.on_need_key(3);
+        tx.on_key_ready(2, f2);
+        assert!(!tx.key_frame_queued());
+        assert!(matches!(tx.plan(), Plan::Encode { .. }));
+        assert_eq!(tx.st.lock().unwrap().recovery_acked_epoch, 1);
         tx.conn.close(0u32.into(), b"done");
         client.close().await;
     }
