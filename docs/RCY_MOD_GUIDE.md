@@ -324,6 +324,8 @@ Windows 和 macOS 作業涵蓋 `clipfiles::tests` 及背景連線隔離。Linux 
 
 ### 發行與更新來源
 
+兩個工作流程手動執行時均可用 `macos_runner` 選擇 `macos-15` 或 `macos-26`。若 GitHub 提示 Apple Silicon 容量不足，可在同一提交選另一個映像重試。ARM64 測試會核對執行器架構。Android Debug 與 Release 都會從實際 APK 驗證 ARM64 原生庫的 ELF 區段是否支援 16 KiB 記憶體頁面。Release 先建置及檢查 APK，再檢查簽章設定。缺少正式憑證時 Android 作業會失敗，不上傳未簽章的 APK。
+
 [Release](../.github/workflows/release.yml) 的 `auto` 在一般版本標籤或留空時選擇 `rcy`，預設產物為 Windows x64 EXE、macOS ARM64 ZIP 和 Android ARM64 APK。另可選 `pc`、`macos`、`android`、`linux`、`ios` 或 `all`。Intel Mac 需選 `macos` 或 `all`。發行標籤必須與工作區 `Cargo.toml` 及 `CHANGELOG.md` 相符。請先閱讀[發行驗收清單](RELEASE_CHECKLIST.md)。
 
 手動執行時將 `tag` 留空，會在建置後彙整 `rcy-release-bundle`，核對所選平台產物，產生 `SHA256SUMS` 和說明。若含 Android，還會驗證簽章、版本碼、APK 摘要及 `latest.json`。清單中的網址依預期標籤產生，演練本身不會建立標籤或發布 GitHub Release。

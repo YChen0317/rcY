@@ -11,6 +11,11 @@ on:
       - "ios-v*"
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: Hosted Apple Silicon runner
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
       tag:
         description: "Leave empty for a full rehearsal (Android signing required). To publish, use v<workspace version> or a matching platform tag."
         required: false
@@ -121,7 +126,7 @@ jobs:
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
-            term_proc::tests::checked_output window::input::tests window::proc::ime_ window::notice::notice_lines \
+            term_proc::tests::checked_output term_proc::tests::sync_logon_probe window::input::tests window::proc::ime_ window::notice::notice_lines \
             window::displays::tests::vdisplay_memory
 
       - name: Test display fallback without hardware
@@ -177,15 +182,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Check Android signing configuration
-        env:
-          READY: ${{ secrets.ANDROID_KEYSTORE_B64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
-        run: |
-          if [[ "$READY" != true ]]; then
-            echo "::error::Release and rehearsal require ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD. For debug APKs use rcY CI."
-            exit 1
-          fi
 
       - uses: actions/setup-java@v5
         with:
@@ -244,13 +240,21 @@ jobs:
           gradle --no-daemon -p apps/rc-android :app:assembleRelease
           apk=apps/rc-android/app/build/outputs/apk/release/remote-control-release-unsigned.apk
           unzip -tq "$apk"
-          unzip -p "$apk" lib/arm64-v8a/librc_android.so > "$RUNNER_TEMP/librc_android.so"
-          readelf -h "$RUNNER_TEMP/librc_android.so" | grep -F AArch64
+          python3 -I .github/scripts/verify-android-elf.py "$apk"
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='com.rc.android'" "$RUNNER_TEMP/badging.txt" | grep -F "versionName='$RC_BUILD_VERSION'"
           mkdir -p dist
           "$tools/zipalign" -f -P 16 4 "$apk" dist/remote-control-unsigned.apk
+
+      - name: Check Android signing configuration
+        env:
+          READY: ${{ secrets.ANDROID_KEYSTORE_B64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          if [[ "$READY" != true ]]; then
+            echo "::error::Release and rehearsal require ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD. For debug APKs use rcY CI."
+            exit 1
+          fi
 
       - name: Sign APK and verify the certificate
         id: sign
@@ -299,7 +303,7 @@ jobs:
   macos:
     needs: [plan]
     if: needs.plan.outputs.build_macos == 'true'
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
@@ -320,6 +324,7 @@ jobs:
       - name: Test macOS desktop regressions
         if: matrix.arch == 'arm64'
         run: |
+          test "$(uname -m)" = arm64
           cargo test --locked --target aarch64-apple-darwin -p rc-ident -p rc-proto -p rc-stream
           cargo test --locked --target aarch64-apple-darwin -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \

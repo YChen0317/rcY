@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import subprocess
 import sys
@@ -79,8 +80,24 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("if", step(CLIENT["android"], "sign"))
         self.execute(CLIENT["android"], "Check Android signing configuration", READY="false", fail=True)
         self.execute(CLIENT["android"], "Check Android signing configuration", READY="true")
+        steps = CLIENT["android"]["steps"]
+        gate = step(CLIENT["android"], "Check Android signing configuration")
+        self.assertNotIn("continue-on-error", gate)
+        self.assertLess(steps.index(step(CLIENT["android"], "Build and validate ARM64 APK")), steps.index(gate))
+        self.assertLess(steps.index(gate), steps.index(step(CLIENT["android"], "sign")))
         self.assertIn(":app:assembleDebug", str(CI["android"]))
         self.assertNotIn("ANDROID_KEYSTORE", str(CI["android"]))
+
+    def test_android_elf_requires_aligned_loads_in_both_apks(self):
+        check = runpy.run_path(str(HERE / "verify-android-elf.py"))["check_segments"]
+        aligned = "  LOAD 0x001000 0x005000 0x0 0x200 0x200 R E 0x4000\n"
+        self.assertEqual(check(aligned + aligned.replace("0x4000", "0x10000")), 2)
+        for broken in ("", "  NOTE 0x1", aligned + aligned.replace("0x4000", "0x1000"),
+                       aligned.replace("0x005000", "0x006000")):
+            with self.assertRaises(ValueError):
+                check(broken)
+        for android in (CI["android"], CLIENT["android"]):
+            self.assertIn("verify-android-elf.py", str(android["steps"]))
 
     def test_plans(self):
         for target in ("auto", "rcy", "pc", "android", "macos", "linux", "ios", "all"):
@@ -263,7 +280,7 @@ echo "package: name='com.rc.android' versionCode='100400001'"
         git("init", "-q")
         base = git("write-tree")
         for path in ("crates/rc-proto/a", "crates/rc-viewer/b", "apps/rc-relay/c", "apps/rc-android/d",
-                     "vendor/iroh/e", "Cargo.toml", "Cargo.lock", "README.md"):
+                     "vendor/iroh/e", ".github/scripts/verify-android-elf.py", "Cargo.toml", "Cargo.lock", "README.md"):
             git("read-tree", base)
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).touch()
