@@ -806,6 +806,10 @@ fn service_action(
     current: &str, helper: Option<&str>, other: bool, missing: bool, unresponsive: bool,
 ) -> Option<ServiceAction> {
     if let Some(version) = helper {
+        // These two rcY service builds predate the fork's own 0.x series.
+        if current.starts_with("0.") && matches!(version, "1.4.0-rc.1" | "1.4.0-rc.2") {
+            return Some(ServiceAction::Update(version.to_string()));
+        }
         if crate::update::is_newer(version, current) {
             // Launching an old portable copy should not suggest downgrading a newer service.
             return Some(ServiceAction::Newer(version.to_string()));
@@ -2947,6 +2951,16 @@ mod tests {
         assert_eq!(service_action(current, None, false, false, false), None);
         assert_eq!(service_action(current, None, false, false, true), Some(ServiceAction::Repair));
         assert_eq!(crate::update::parse_pipe_version("err\tunknown version"), None);
+    }
+
+    #[test]
+    fn service_prompt_updates_pre_renumbering_rcy_builds() {
+        for previous in ["1.4.0-rc.1", "1.4.0-rc.2"] {
+            assert_eq!(service_action("0.1.1", Some(previous), false, false, false),
+                       Some(ServiceAction::Update(previous.into())));
+        }
+        assert_eq!(service_action("0.1.1", Some("1.4.0"), false, false, false),
+                   Some(ServiceAction::Newer("1.4.0".into())));
     }
 
     #[test]

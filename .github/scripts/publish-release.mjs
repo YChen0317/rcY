@@ -141,7 +141,10 @@ async function buildManifest() {
     const base = (parts[0] || 0) * 1_000_000 + (parts[1] || 0) * 1_000 + (parts[2] || 0);
     const preMatch = dashIdx >= 0 ? noBuild.slice(dashIdx + 1).match(/(\d+)$/) : null;
     const stage = dashIdx < 0 ? 99 : Math.min(98, Math.max(1, preMatch ? parseInt(preMatch[1], 10) : 1));
-    const code = Math.max(1, base * 100 + stage);
+    const properties = fs.readFileSync('apps/rc-android/gradle.properties', 'utf8');
+    const offset = properties.match(/^rcyVersionCodeBase=(\d+)$/m);
+    if (!offset) throw new Error('Missing rcyVersionCodeBase in gradle.properties');
+    const code = Number(offset[1]) + base * 100 + stage;
     const name = path.basename(apkPath);
     const apkUrls = [];
     if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);
