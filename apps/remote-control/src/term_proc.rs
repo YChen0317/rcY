@@ -263,6 +263,22 @@ impl std::fmt::Display for NoFileUser {
 
 impl std::error::Error for NoFileUser {}
 
+/// Only impersonate the exact logon which admitted this sync. Never select
+/// a new user's home for an existing stream after a console switch.
+pub(crate) fn as_sync_user<T>(expected: Option<ConsoleLogon>, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let Some(expected) = expected else { return as_file_user(false, f) };
+    let (current, token) = signed_in_console()?;
+    anyhow::ensure!(current == expected, "console user changed during sync");
+    let home = profile_dir(&token)?;
+    with_token(&token, || f(&home))?
+}
+
+impl ConsoleLogon {
+    pub(crate) fn active_session(self) -> bool {
+        unsafe { WTSGetActiveConsoleSessionId() == self.session }
+    }
+}
+
 /// File access must not inherit the terminal's unattended SYSTEM fallback.
 pub fn as_file_user<T>(service: bool, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     if !service {
@@ -891,13 +907,6 @@ pub(crate) fn privacy_watch(marker: &str, generation: u64) -> Result<Exec> {
     Ok(child)
 }
 
-/// Unlike the legacy terminal helpers, never fall back to SYSTEM.
-pub fn self_piped_args(args: &[&str]) -> Result<Exec> {
-    let (logon, token) = signed_in_console()?;
-    let cmd = win32_command_line(&crate::install::live_exe()?, args)?;
-    console_piped(logon, token, &cmd)
-}
-
 fn console_piped(logon: ConsoleLogon, token: Owned, cmd: &str) -> Result<Exec> {
     let who = who_with_token(token)?;
     anyhow::ensure!(console_logon()? == logon, "console user changed");
@@ -917,13 +926,18 @@ fn piped(who: &Who, cmd: &str) -> Result<Exec> {
     Ok(Exec { proc, stdin: file(in_w), stdout: file(out_r), stderr: file(err_r), _temp_script: None })
 }
 
-pub fn self_as_user_checked(args: &[&str], timeout: std::time::Duration) -> Result<Vec<u8>> {
-    checked_output(self_piped_args(args)?, args.first().copied().unwrap_or("remote-control"), timeout)
-}
-
 /// Use the token we checked, never a freshly selected user or an impersonated
 /// thread (CreateProcessW would still use the service process token).
 pub(crate) fn wsl_checked(logon: Option<ConsoleLogon>, args: &[&str]) -> Result<Vec<u8>> {
+    let seconds = if args.first() == Some(&"--terminate") { 15 } else { 5 };
+    wsl_run_checked(logon, args, seconds)
+}
+
+pub(crate) fn wsl_start_checked(logon: Option<ConsoleLogon>, args: &[&str]) -> Result<Vec<u8>> {
+    wsl_run_checked(logon, args, 30)
+}
+
+fn wsl_run_checked(logon: Option<ConsoleLogon>, args: &[&str], seconds: u64) -> Result<Vec<u8>> {
     let cmd = win32_command_line(&wsl_exe(), args)?;
     let child = if let Some(logon) = logon {
         let (current, token) = signed_in_console()?;
@@ -932,7 +946,6 @@ pub(crate) fn wsl_checked(logon: Option<ConsoleLogon>, args: &[&str]) -> Result<
     } else {
         piped(&who(false, false)?, &cmd)?
     };
-    let seconds = if args.first() == Some(&"--terminate") { 15 } else { 5 };
     checked_output(child, "wsl.exe", std::time::Duration::from_secs(seconds))
 }
 
