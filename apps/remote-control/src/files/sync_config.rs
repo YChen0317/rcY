@@ -8,6 +8,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 pub(super) fn path(key: &Path) -> PathBuf {
@@ -163,7 +164,7 @@ fn source_name(root: &Path) -> Result<String> {
 }
 
 impl Task {
-    fn validate_fields(&self) -> Result<()> {
+    fn validate_fields(&self) -> Result<String> {
         ensure!(
             !self.id.is_empty()
                 && self.id.len() <= 128
@@ -182,9 +183,9 @@ impl Task {
             (64..=1048576).contains(&self.kib_per_sec),
             "rate must be 64–1048576 KiB/s"
         );
-        destination(source_name(&self.local_dir)?, &self.remote_subdir)?;
+        let target = destination(source_name(&self.local_dir)?, &self.remote_subdir)?;
         filters(&self.local_dir, &self.excludes)?;
-        Ok(())
+        Ok(target)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -212,25 +213,83 @@ impl Task {
     }
 }
 
+// Include the component boundary before sorting. All descendants of
+// "work/" immediately follow it, and "work-old/" is a separate tree.
+fn target_key(path: &str) -> String {
+    format!("{}/", path.to_lowercase())
+}
+
+fn ensure_disjoint(a: &str, b: &str) -> Result<()> {
+    ensure!(
+        !a.starts_with(b) && !b.starts_with(a),
+        "{}",
+        tr(
+            "同一设备的同步目标目录不能相同或互相包含",
+            "Sync destinations on the same device must not be identical or nested"
+        )
+    );
+    Ok(())
+}
+
 fn validate_tasks(tasks: &[Task]) -> Result<()> {
     let mut ids = HashSet::new();
-    let mut targets = HashSet::new();
+    let mut targets = Vec::with_capacity(tasks.len());
     for task in tasks {
         // A temporarily offline drive must not prevent removing its task or
         // stopping a different folder. Check existence per row and at launch.
-        task.validate_fields()?;
+        let target = task.validate_fields()?;
         ensure!(ids.insert(&task.id), "duplicate task id");
-        let name = destination(source_name(&task.local_dir)?, &task.remote_subdir)?.to_lowercase();
-        ensure!(
-            targets.insert((task.device.trim().to_lowercase(), name)),
-            "{}",
-            tr(
-                "目标目录重复，请指定不同的远端子目录",
-                "Duplicate destination. Choose a different remote subfolder"
-            )
-        );
+        targets.push((task.device.trim().to_lowercase(), target_key(&target)));
+    }
+    targets.sort_unstable();
+    for pair in targets.windows(2) {
+        let (peer, parent) = &pair[0];
+        let (other, child) = &pair[1];
+        if peer == other {
+            ensure_disjoint(parent, child)?;
+        }
     }
     Ok(())
+}
+
+static ACTIVE_TARGETS: Mutex<Vec<(iroh::EndpointId, String)>> = Mutex::new(Vec::new());
+
+#[must_use]
+pub(super) struct TargetGuard {
+    peer: iroh::EndpointId,
+    paths: Vec<String>,
+}
+
+// Different device aliases can resolve to the same peer. Reserve the whole
+// batch atomically, after Folder has validated each relative destination.
+pub(super) fn reserve_targets<'a>(
+    peer: iroh::EndpointId,
+    targets: impl Iterator<Item = &'a str>,
+) -> Result<TargetGuard> {
+    let mut paths: Vec<_> = targets.map(target_key).collect();
+    paths.sort_unstable();
+    for pair in paths.windows(2) {
+        ensure_disjoint(&pair[0], &pair[1])?;
+    }
+    let mut active = ACTIVE_TARGETS.lock().unwrap();
+    for (id, path) in active.iter() {
+        if *id == peer {
+            for requested in &paths {
+                ensure_disjoint(path, requested)?;
+            }
+        }
+    }
+    active.extend(paths.iter().cloned().map(|path| (peer, path)));
+    Ok(TargetGuard { peer, paths })
+}
+
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        ACTIVE_TARGETS
+            .lock()
+            .unwrap()
+            .retain(|(id, path)| *id != self.peer || self.paths.binary_search(path).is_err());
+    }
 }
 
 pub(super) fn load(path: &Path) -> Result<Vec<Task>> {
@@ -318,6 +377,54 @@ mod tests {
         assert!(check_overlap(&dir.0, &custom).is_err());
         assert!(check_overlap(&custom.join("notes"), &custom).is_err());
         assert!(check_overlap(&dir.0.join("Inbox-other"), &custom).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn same_peer_rejects_nested_targets_in_either_order_at_component_boundaries() -> Result<()> {
+        let dir = TestDir::new()?;
+        let task = |id: &str, peer: &str, target: &str| Task {
+            id: id.into(),
+            device: peer.into(),
+            local_dir: dir.0.join(id).join("Notes"),
+            remote_subdir: target.into(),
+            ..Default::default()
+        };
+        let parent = task("parent", " Laptop ", "");
+        let prefix = task("prefix", "laptop", "notes-old");
+        for target in ["NOTES", "notes/2026", "NoTeS/2026/June"] {
+            let child = task("child", "LAPTOP", target);
+            let mut tasks = [parent.clone(), prefix.clone(), child];
+            assert!(validate_tasks(&tasks).is_err(), "{target}");
+            tasks.reverse();
+            assert!(validate_tasks(&tasks).is_err(), "{target}");
+        }
+        validate_tasks(&[parent, prefix, task("other", "desktop", "notes/2026")])?;
+        validate_tasks(&[task("a", "peer", "work/a"), task("b", "peer", "work/b")])?;
+        let nested = [task("a", "peer", "work/a"), task("b", "peer", "WORK/A/b")];
+        let path = dir.0.join("rcy-sync.json");
+        assert!(save(&path, &nested).is_err());
+        fs::write(&path, serde_json::to_vec(&nested)?)?;
+        assert!(load(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_peer_reservations_are_atomic_and_released_on_drop() -> Result<()> {
+        let peer = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let first = reserve_targets(peer, ["Work/Notes"].into_iter())?;
+        for target in ["WORK/NOTES", "work", "work/notes/June"] {
+            assert!(reserve_targets(peer, [target].into_iter()).is_err(), "{target}");
+        }
+        assert!(reserve_targets(peer, ["free", "work"].into_iter()).is_err());
+        assert!(reserve_targets(peer, ["x", "X/y"].into_iter()).is_err());
+        let _siblings = reserve_targets(peer, ["work/notes-old", "work/tasks", "free", "x"].into_iter())?;
+        let _other = reserve_targets(other, ["Work/Notes"].into_iter())?;
+        drop(first);
+        let _retry = reserve_targets(peer, ["work/notes"].into_iter())?;
+        assert!(reserve_targets(other, ["work"].into_iter()).is_err());
+        assert!(reserve_targets(peer, ["free"].into_iter()).is_err());
         Ok(())
     }
 
