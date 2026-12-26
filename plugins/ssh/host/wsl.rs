@@ -31,47 +31,7 @@ pub(crate) fn ssh_config(device: &str) -> Result<String> {
     format_ssh_config(device, exe.to_str().context("SSH proxy path is not Unicode")?)
 }
 
-fn format_ssh_config(device: &str, path: &str) -> Result<String> {
-    ensure!(
-        !device.is_empty()
-            && device.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            && !device.starts_with('-'),
-        "use a device ID or a simple alias"
-    );
-    // OpenSSH expands percent tokens before passing ProxyCommand to the
-    // platform shell. Keep the executable a single double-quoted argument.
-    ensure!(!path.contains(['\r', '\n', '\0']), "invalid SSH proxy path");
-    let mut quoted = String::new();
-    for ch in path.chars() {
-        if ch == '%' {
-            quoted.push('%');
-        } else if ch == '"' || (cfg!(unix) && matches!(ch, '$' | '`' | '\\')) {
-            quoted.push('\\');
-        }
-        quoted.push(ch);
-    }
-    Ok(format!(
-        r#"# Client: ~/.ssh/config
-Host rcy-{device}
-    HostName rcy-{device}
-    ProxyCommand "{quoted}" wsl-proxy {device}
-    StrictHostKeyChecking ask
-
-# Windows: %UserProfile%\.wslconfig
-# [wsl2]
-# localhostForwarding=true
-# vmIdleTimeout=60000
-
-# WSL: /etc/ssh/sshd_config
-# Port 2223
-# ListenAddress 127.0.0.1
-# PasswordAuthentication no
-# PermitRootLogin no
-# Ubuntu 24.04: prevent ssh.socket from overriding the configured port:
-# sudo systemctl disable --now ssh.socket
-# sudo systemctl enable --now ssh.service && sudo systemctl restart ssh.service"#
-    ))
-}
+use rcy_ssh_plugin::format_ssh_config;
 
 static ACTIVE_TUNNELS: AtomicUsize = AtomicUsize::new(0);
 
@@ -138,10 +98,19 @@ pub(crate) async fn listener(
     let tunnel = Arc::new(Tunnel { source, ..Default::default() });
     // The JoinSet owns all bridges. A stop or reconfiguration drops the
     // listener, every accepted socket, and the old transport pool together.
-    let mut bridges = tokio::task::JoinSet::new();
+    let mut bridges = tokio::task::JoinSet::<Result<()>>::new();
     loop {
         tokio::select! {
-            Some(_) = bridges.join_next() => {}
+            Some(done) = bridges.join_next() => {
+                let result = done.unwrap_or_else(|e| Err(e.into()));
+                if let Err(e) = &result {
+                    eprintln!("WSL SSH: {e:#}");
+                }
+                #[cfg(win_mac_desktop)]
+                if let Some(listening) = &_listening {
+                    listening.report(&result);
+                }
+            }
             incoming = listener.accept(), if bridges.len() < 16 => {
                 let (socket, _) = incoming?;
                 socket.set_nodelay(true)?;
@@ -149,9 +118,7 @@ pub(crate) async fn listener(
                 let key = key.to_owned();
                 bridges.spawn(async move {
                     let (read, write) = socket.into_split();
-                    if let Err(e) = proxy(id, Some(&tunnel), read, write, &key).await {
-                        eprintln!("WSL SSH: {e:#}");
-                    }
+                    proxy(id, Some(&tunnel), read, write, &key).await
                 });
             }
         }
@@ -372,7 +339,10 @@ struct Host {
 impl Host {
     fn new(key: &std::path::Path, service: bool) -> Result<Self> {
         let cfg = crate::rcy::Config::load(key)?;
-        ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
+        ensure!(cfg.wsl_ssh_enabled, crate::i18n::tr(
+            "被控端未启用 WSL SSH，请在被控端允许 WSL SSH 连接",
+            "WSL SSH is disabled. Enable incoming WSL SSH connections on the remote PC.",
+        ));
         let logon = service.then(crate::term_proc::console_logon).transpose()?;
         Ok(Self { key: key.to_owned(), cfg, logon })
     }

@@ -1,5 +1,41 @@
 use super::*;
-use crate::hotkeys::Action;
+use super::super::tray;
+use crate::hotkeys::{Action, Hotkey, Hotkeys};
+use std::sync::mpsc::{self, TryRecvError};
+
+// Unlike a read in App::background, a save must survive hiding the window.
+pub(super) struct HotkeySave {
+    old: Hotkeys,
+    next: Hotkeys,
+    result: mpsc::Receiver<anyhow::Result<()>>,
+}
+
+impl HotkeySave {
+    fn poll(
+        &self,
+        rollback: impl FnOnce(Hotkeys, anyhow::Error) -> anyhow::Error,
+    ) -> Option<(Hotkeys, Option<anyhow::Error>)> {
+        let error = match self.result.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Ok(Ok(())) => return Some((self.next, None)),
+            Err(TryRecvError::Disconnected) => rollback(self.old,
+                anyhow::anyhow!("{}", tr("快捷键保存中断", "Shortcut save interrupted"))),
+            #[cfg(not(windows))]
+            Ok(Err(e)) => rollback(self.old, e),
+            #[cfg(windows)]
+            Ok(Err(e)) => e, // The worker already restored the tray binding.
+        };
+        Some((self.old, Some(error)))
+    }
+}
+
+fn rollback_shortcut(old: Hotkeys, err: anyhow::Error) -> anyhow::Error {
+    match tray::set_boss_key(old.get(Action::Boss)) {
+        Ok(()) => err,
+        Err(rollback) => err.context(format!("{}: {rollback}",
+            tr("无法恢复原全局快捷键", "Could not restore previous global shortcut"))),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct HotkeyRecording {
@@ -14,12 +50,57 @@ impl HotkeyRecording {
 }
 
 impl App {
+    fn save_hotkeys(&mut self, old: Hotkeys, next: Hotkeys) {
+        let recording = self.recording.take();
+        if recording.is_some() { host::record_hotkey(false); }
+        // macOS owns the global binding on the application thread.
+        #[cfg(not(windows))]
+        if let Err(e) = tray::set_boss_key(next.get(Action::Boss)) {
+            if old.get(Action::Boss) != next.get(Action::Boss) {
+                let e = if recording.is_some_and(HotkeyRecording::restore_boss) {
+                    rollback_shortcut(old, e)
+                } else { e };
+                self.toast(Tone::Err, format!("{e:#}"));
+                return;
+            }
+            // A startup conflict must not block unrelated session settings.
+            crate::log!("lobby: global shortcut still unavailable: {e:#}");
+        }
+        let (tx, result) = mpsc::channel();
+        if self.b.enqueue(move |b| {
+            // Windows communicates with the tray thread synchronously. Keep
+            // both the registration and any rollback off the window thread.
+            #[cfg(windows)]
+            let saved = tray::set_boss_key(next.get(Action::Boss))
+                .and_then(|()| b.save_hotkeys(next))
+                .map_err(|e| rollback_shortcut(old, e));
+            #[cfg(not(windows))]
+            let saved = b.save_hotkeys(next);
+            let _ = tx.send(saved);
+        }) {
+            self.hotkey_save = Some(HotkeySave { old, next, result });
+        } else if let Err(e) = tray::set_boss_key(old.get(Action::Boss)) {
+            // enqueue already reported the queue error.
+            self.toast(Tone::Err, format!("{e:#}"));
+        }
+    }
+
+    pub(super) fn poll_hotkey_save(&mut self) {
+        let Some(save) = &self.hotkey_save else { return };
+        let Some((keys, error)) = save.poll(rollback_shortcut) else { return };
+        self.hotkeys = Some(keys);
+        self.hotkey_save = None;
+        if let Some(e) = error {
+            self.toast(Tone::Err, format!("{e:#}"));
+        }
+    }
+
     pub(super) fn cancel_hotkey_recording(&mut self) {
         if let Some(recording) = self.recording.take() {
             host::record_hotkey(false);
             if recording.restore_boss()
                 && let Some(keys) = self.hotkeys
-                && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
+                && let Err(e) = tray::set_boss_key(keys.get(Action::Boss))
             {
                 self.toast(Tone::Err, format!("{e:#}"));
             }
@@ -27,21 +108,21 @@ impl App {
     }
 
     fn hotkey_settings(&mut self, ui: &mut egui::Ui) {
-        use crate::hotkeys::{Hotkey, Hotkeys};
         ui.add_space(22.0);
         set_head(ui, tr("快捷键", "Keyboard shortcuts"), None);
-        if self.hotkeys.is_none()
+        let saving = self.hotkey_save.is_some();
+        if !saving && self.hotkeys.is_none()
             && (!self.hotkeys_load_failed || ui.button(tr("重新读取快捷键", "Retry loading shortcuts")).clicked())
         {
-            match self.b.hotkeys() {
-                Ok(keys) => self.hotkeys = Some(keys),
+            self.background("hotkeys", |b| b.hotkeys(), |app, _, result| match result {
+                Ok(keys) => app.hotkeys = Some(keys),
                 Err(e) => {
-                    self.hotkeys_load_failed = true;
-                    self.toast(Tone::Err, format!("{e:#}"));
+                    app.hotkeys_load_failed = true;
+                    app.toast(Tone::Err, format!("{e:#}"));
                 }
-            }
+            });
         }
-        let Some(keys) = self.hotkeys else { return };
+        let Some(keys) = self.hotkey_save.as_ref().map(|save| save.next).or(self.hotkeys) else { return };
         let mut update = None;
         if let Some(HotkeyRecording { action, .. }) = self.recording
             && let Some((vk, mods)) = host::recorded_hotkey()
@@ -107,7 +188,7 @@ impl App {
                             Action::Boss => tr("老板键（全局）", "Boss mode (global)"),
                             #[cfg(not(windows))]
                             Action::Boss if current_rec.is_none() && keys.get(action).is_some()
-                                && !super::super::tray::boss_registered() =>
+                                && !tray::boss_registered() =>
                                 tr("最小化窗口（全局键不可用）", "Minimize (global unavailable)"),
                             #[cfg(not(windows))]
                             Action::Boss => tr("最小化 / 恢复本机窗口（全局）", "Minimize / restore local windows (global)"),
@@ -152,7 +233,7 @@ impl App {
                                     } else {
                                         Btn::new(&text).look(Look::Ghost)
                                     };
-                                    if btn.height(26.0).show(ui).clicked() {
+                                    if btn.height(26.0).enabled(!saving).show(ui).clicked() {
                                         start_record = Some(action);
                                     }
                                 }
@@ -161,7 +242,9 @@ impl App {
                     }
                     ui.add_space(6.0);
                     let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                    let hint = if current_rec.is_some() {
+                    let hint = if saving {
+                        tr("正在保存快捷键…", "Saving shortcuts…")
+                    } else if current_rec.is_some() {
                         tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
                     } else {
                         tr("点击按键修改 · 录键时按 Backspace 可禁用", "Click a key to change · Backspace disables while recording")
@@ -174,7 +257,7 @@ impl App {
                                 if Btn::new(tr("恢复默认", "Reset defaults"))
                                     .look(Look::Ghost)
                                     .height(26.0)
-                                    .enabled(current_rec.is_none())
+                                    .enabled(!saving && current_rec.is_none())
                                     .show(ui)
                                     .clicked()
                                 {
@@ -199,18 +282,18 @@ impl App {
                 recording.action = action;
             } else {
                 #[cfg(not(windows))]
-                let boss_was_registered = super::super::tray::boss_registered();
+                let boss_was_registered = tray::boss_registered();
                 // The Windows binding lives on the tray thread. Reapplying the
                 // current key is idempotent and detects a startup conflict.
                 #[cfg(windows)]
                 let boss_was_registered = keys.get(Action::Boss).is_some_and(|key| {
-                    if let Err(e) = super::super::tray::set_boss_key(Some(key)) {
+                    if let Err(e) = tray::set_boss_key(Some(key)) {
                         crate::log!("lobby: global shortcut unavailable before recording: {e:#}");
                         return false;
                     }
                     true
                 });
-                match super::super::tray::set_boss_key(None) {
+                match tray::set_boss_key(None) {
                     Ok(()) => {
                         self.recording = Some(HotkeyRecording { action, boss_was_registered });
                         host::record_hotkey(true);
@@ -220,21 +303,46 @@ impl App {
             }
         }
         if let Some(next) = update {
-            let recording = self.recording.take();
-            if recording.is_some() { host::record_hotkey(false); }
-            match self.b.set_hotkeys(keys, next) {
-                Ok(()) => self.hotkeys = Some(next),
-                Err(e) => {
-                    self.toast(Tone::Err, format!("{e:#}"));
-                    if recording.is_some_and(HotkeyRecording::restore_boss)
-                        && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
-                    {
-                        self.toast(Tone::Err, format!("{e:#}"));
-                    }
-                }
-            }
+            self.save_hotkeys(keys, next);
         }
     }
+}
+
+#[test]
+fn hotkey_save_waits_for_confirmation_and_restores_on_error() {
+    let old = Hotkeys::default();
+    let next = old.with(Action::Boss, None).unwrap();
+    let (tx, result) = mpsc::channel();
+    let save = HotkeySave { old, next, result };
+    let no_rollback = |_, _| -> anyhow::Error { panic!("pending or successful save must not roll back") };
+    assert!(save.poll(no_rollback).is_none());
+    tx.send(Ok(())).unwrap();
+    let (keys, error) = save.poll(no_rollback).unwrap();
+    assert_eq!(keys, next);
+    assert!(error.is_none());
+
+    let (tx, result) = mpsc::channel();
+    let save = HotkeySave { old, next, result };
+    tx.send(Err(anyhow::anyhow!("disk full"))).unwrap();
+    let mut restored = false;
+    let (keys, error) = save.poll(|previous, e| {
+        restored = true;
+        assert_eq!(previous, old);
+        e
+    }).unwrap();
+    assert_eq!(keys, old);
+    assert_eq!(error.unwrap().to_string(), "disk full");
+    assert_eq!(restored, cfg!(not(windows)));
+
+    let (tx, result) = mpsc::channel();
+    let save = HotkeySave { old, next, result };
+    drop(tx);
+    let (keys, error) = save.poll(|previous, _| {
+        assert_eq!(previous, old);
+        anyhow::anyhow!("rolled back")
+    }).unwrap();
+    assert_eq!(keys, old);
+    assert_eq!(error.unwrap().to_string(), "rolled back");
 }
 
 #[test]
@@ -562,7 +670,7 @@ impl App {
             self.toast(Tone::Ok, tr("诊断报告已复制", "Diagnostic report copied"));
         }
         if let Some(act) = pending_action {
-            self.handle_doctor_action(ui.ctx(), snap, act);
+            self.handle_doctor_action(ui.ctx(), act);
         }
 
         ui.add_space(22.0);
@@ -578,33 +686,47 @@ impl App {
         group(ui, |ui| {
             if windows {
                 let installed = b.service_installed();
+                let action = b.service_action();
                 let busy = b.busy();
-                let (title, desc) = match (installed, snap.service) {
+                let versions;
+                let (title, desc) = match (&action, installed, snap.service) {
                     _ if b.retired() => (
                         tr("旧版大厅", "Previous lobby version"),
                         tr("请重新打开已安装的新版程序，不要从备份切换服务", "Reopen the installed app instead of using this backup"),
                     ),
-                    (true, true) if missing => (
+                    (Some(backend::ServiceAction::Update(v)), true, _) => {
+                        versions = format!("v{v} → v{}", crate::update::APP_VERSION);
+                        (versions.as_str(), tr("更新将重启后台服务并中断当前连接", "Updating restarts the service and interrupts active sessions"))
+                    }
+                    (Some(backend::ServiceAction::Repair), true, _) => (
+                        tr("后台服务未响应", "Background service not responding"),
+                        tr("修复将重启后台服务", "Repair will restart the service"),
+                    ),
+                    (Some(backend::ServiceAction::Newer(v)), true, _) => {
+                        versions = format!("v{v} → v{}", crate::update::APP_VERSION);
+                        (versions.as_str(), tr("服务版本较新。降级会中断连接，建议打开新版主程序", "The service is newer. Downgrading interrupts connections. Open the newer app."))
+                    }
+                    (_, true, true) if missing => (
                         tr("运行中（原程序已被重命名或移动）", "Running (original executable renamed or moved)"),
                         tr("点击「切换至此版本」以更新后台服务路径", "Click \"Use This Version\" to update the background service path"),
                     ),
-                    (true, true) if other => (
+                    (_, true, true) if other => (
                         tr("运行中（程序路径不一致）", "Running (different executable path)"),
                         tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
                     ),
-                    (true, true) => (
+                    (_, true, true) => (
                         tr("运行中", "Running"),
                         tr("关闭窗口后仍保持在线", "Keeps this PC online after closing the window"),
                     ),
-                    (true, false) if missing => (
+                    (_, true, false) if missing => (
                         tr("已安装（原程序路径无效）", "Installed (original executable not found)"),
                         tr("原程序可能已被重命名或移动，点击「切换至此版本」恢复", "The original executable may have been renamed or moved — click \"Use This Version\" to restore"),
                     ),
-                    (true, false) if other => (
+                    (_, true, false) if other => (
                         tr("已安装（未运行，程序路径不一致）", "Installed (not running, different path)"),
                         tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
                     ),
-                    (true, false) => (
+                    (_, true, false) => (
                         tr("已安装（未运行）", "Installed (not running)"),
                         tr("安装后支持开机自启并允许锁屏界面控制（需管理员权限）", "Enables online at boot & lock-screen control (requires admin)"),
                     ),
@@ -627,7 +749,11 @@ impl App {
                             b.service(true);
                         }
                     } else {
-                        if installed && other && Btn::new(tr("切换至此版本", "Use This Version")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
+                        if let Some(action) = &action
+                            && Btn::new(action.label()).icon(ic::SHIELD)
+                                .look(if matches!(action, backend::ServiceAction::Newer(_)) { Look::Danger } else { Look::Primary })
+                                .show(ui).clicked()
+                        {
                             b.service(true);
                         }
                         if Btn::new(tr("卸载", "Uninstall")).icon(ic::SHIELD).show(ui).clicked() {
@@ -818,12 +944,12 @@ impl App {
                                 if super::backend::PREVIEW {
                                     self.b.preview_only();
                                 } else {
-                                    match self.b.request("batch-revoke") {
-                                        Ok(reply) if reply.is_empty() => self.toast(Tone::Ok, tr(
+                                    self.background("batch-revoke", |b| b.request("batch-revoke"), |app, _, result| match result {
+                                        Ok(reply) if reply.is_empty() => app.toast(Tone::Ok, tr(
                                             "已撤销批量注册码（已注册设备不受影响）", "Batch code revoked (enrolled devices kept)",
                                         )),
-                                        _ => self.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
-                                    }
+                                        _ => app.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
+                                    });
                                 }
                             }
                         });
@@ -839,25 +965,29 @@ impl App {
                         let copy = Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked();
                         if !export && !copy { return; }
                         if super::backend::PREVIEW { self.b.preview_only(); return; }
-                        let Ok(code) = self.b.request("batch-code-reuse") else {
-                            self.toast(Tone::Err, tr("未能生成批量注册码，请检查后台服务是否在线且已更新", "Could not get a batch code; check that the service is online and up to date"));
-                            return;
-                        };
-                        let code = code.trim();
-                        if !rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me) {
-                            self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
-                            return;
-                        }
-                        let cfg = self.deploy_opts.build_deploy_config(snap, code.to_owned());
-                        if export {
-                            match crate::deploy::export_config(&cfg) {
-                                Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
-                                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+                        let opts = self.deploy_opts;
+                        let snap = snap.clone();
+                        self.background("batch-code", move |b| -> anyhow::Result<String> {
+                            let code = b.request("batch-code-reuse")?;
+                            let code = code.trim();
+                            anyhow::ensure!(
+                                rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me),
+                                "{}", tr("未收到本机的有效批量注册码", "No valid batch code for this controller")
+                            );
+                            let cfg = opts.build_deploy_config(&snap, code.to_owned());
+                            if export {
+                                Ok(crate::deploy::export_config(&cfg)?.display().to_string())
+                            } else {
+                                Ok(crate::deploy::render_powershell_command(&cfg))
                             }
-                        } else {
-                            ui.ctx().copy_text(crate::deploy::render_powershell_command(&cfg));
-                            self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
-                        }
+                        }, move |app, ctx, result| match result {
+                            Ok(path) if export => app.toast(Tone::Ok, format!("{} {path}", tr("已导出至", "Saved to"))),
+                            Ok(command) => {
+                                ctx.copy_text(command);
+                                app.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
+                            }
+                            Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+                        });
                     });
             });
         }
