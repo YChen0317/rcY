@@ -208,6 +208,7 @@ impl SentEntry {
 struct CleanAck {
     frame: u32,
     rtt: Duration,
+    received: Instant,
 }
 
 struct State {
@@ -297,7 +298,9 @@ impl State {
     fn start_datagram(&mut self, now: Instant, bytes: usize) -> u32 {
         let f = self.frame;
         self.frame = self.frame.wrapping_add(1);
-        if self.last_tx_at.is_none_or(|t| now.saturating_duration_since(t) > PLAYOUT_BUDGET) {
+        if self.last_tx_at.is_none_or(|t| now.saturating_duration_since(t) > PLAYOUT_BUDGET)
+            && self.clean_ack.is_none_or(|ack| now.saturating_duration_since(ack.received) > PLAYOUT_BUDGET)
+        {
             self.clean_ack = None;
         }
         self.last_tx_at = Some(now);
@@ -311,10 +314,10 @@ impl State {
         if let Some((sent_at, bytes)) = self.in_flight.remove(&ack.frame) && !ack.resent {
             let rtt = now.saturating_duration_since(sent_at);
             self.sec.frame_rtt.push(rtt.as_secs_f64() * 1000.0);
-            if !ack.recovered && rtt <= PLAYOUT_BUDGET
+            if self.recovery_sent.is_none() && !ack.recovered && rtt <= PLAYOUT_BUDGET
                 && self.clean_ack.is_none_or(|a| self.frame.wrapping_sub(ack.frame) < self.frame.wrapping_sub(a.frame))
             {
-                self.clean_ack = Some(CleanAck { frame: ack.frame, rtt });
+                self.clean_ack = Some(CleanAck { frame: ack.frame, rtt, received: now });
                 self.burst_bytes = self.burst_bytes.max(bytes);
             }
         }
@@ -398,13 +401,12 @@ impl State {
         // The decoded IDR supersedes every older datagram. Their ACKs may
         // never arrive after a loss, but their bytes stay on the ledger.
         self.in_flight.clear();
-        // KeyReady includes decoding. Accept it within playout even if that
-        // took more than one slot. A path switch clears the charged burst.
+        // A matching KeyReady proves the reliable frame already decoded.
+        // Its transfer time can exceed playout. Only the *new* unconfirmed
+        // deltas must fit playout. A path switch clears the charged burst.
         if self.burst_bytes > 0 && let Some(sent) = self.last_tx_at {
-            let rtt = now.saturating_duration_since(sent);
-            if rtt <= PLAYOUT_BUDGET {
-                self.clean_ack = Some(CleanAck { frame, rtt });
-            }
+            let rtt = now.saturating_duration_since(sent).min(PLAYOUT_BUDGET);
+            self.clean_ack = Some(CleanAck { frame, rtt, received: now });
         }
     }
 }
@@ -1221,6 +1223,34 @@ mod tests {
             acks.push_back((now + rtt, Ack { frame, recovered: false, resent: false, prev_mask: 0 }));
         }
         assert!(s.burst_bytes < 400_000, "a repaid burst must not subsidize future frames");
+    }
+
+    #[test]
+    fn a_late_key_ready_resumes_at_the_next_slot_without_erasing_debt() {
+        let start = Instant::now();
+        let slot = Duration::from_secs_f64(1.0 / 120.0);
+        for delay in [80, 81, 100, 500] {
+            let mut s = active_state(start, 4_000_000);
+            s.frame = 2;
+            s.recovery_epoch = 1;
+            s.recovery_sent = Some((1, 1));
+            s.burst_bytes = 1_000_000;
+            s.ledger.charge_sent(0, start, 1_000_000);
+            let decoded = start + Duration::from_millis(delay);
+            s.on_key_ready(1, 1, decoded);
+            let plan = decoded + slot;
+            assert!(s.frame_grant(plan, slot, 1).is_none());
+            s.pressure_until = Some(plan);
+            assert!(s.frame_grant(plan, slot, 0).is_none());
+            s.pressure_until = None;
+            assert!(s.frame_grant(plan, slot, 0).is_some(), "key decoded after {delay} ms");
+            let f = s.start_datagram(plan, 2_000);
+            s.ledger.charge_sent(0, plan, 2_000);
+            assert!(s.frame_grant(plan + slot, slot, 0).is_some(), "waiting for first delta ACK");
+            assert!(s.frame_grant(plan + PLAYOUT_BUDGET + slot, slot, 0).is_none());
+            s.on_ack(Ack { frame: f, recovered: false, resent: true, prev_mask: 0 }, plan + PLAYOUT_BUDGET + slot);
+            assert!(s.frame_grant(plan + PLAYOUT_BUDGET + slot, slot, 0).is_none());
+        }
     }
 
     #[test]

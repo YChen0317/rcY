@@ -110,6 +110,61 @@ struct State {
     line: Option<UnboundedSender<bool>>,
     /// What the host streams now: picture size and the rest.
     streaming: Option<((u32, u32), Streaming)>,
+    #[cfg(windows)]
+    network: NetworkFit,
+}
+
+/// Transport feedback for this window only. The menu and the saved
+/// preference always describe the user's original choice.
+#[cfg(windows)]
+#[derive(Default)]
+struct NetworkFit {
+    limited: bool,
+    consecutive: u8,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct PlaybackSample {
+    pub ready: u64,
+    pub shown: u64,
+    pub lost: bool,
+    pub gap_ms: f64,
+    pub rtt_ms: f64,
+    pub input_p95_ms: f64,
+}
+
+#[cfg(windows)]
+impl NetworkFit {
+    fn observe(&mut self, sample: PlaybackSample) -> bool {
+        let PlaybackSample { ready, shown, lost, gap_ms, rtt_ms, input_p95_ms } = sample;
+        // Static and minimized desktops also have long gaps. Require
+        // active video and corroborating transport evidence.
+        let active = ready >= 20 && shown > 0;
+        let slow = (rtt_ms >= 40.0 || input_p95_ms >= 80.0)
+            && gap_ms >= 80.0 && shown * 3 < ready * 2;
+        // Lower frame rates have wider normal gaps. Idle seconds do not
+        // prove recovery, but need not erase earlier healthy playback.
+        if self.limited && !active && !lost { return false; }
+        let gap_limit = (3000.0 / ready.max(1) as f64).clamp(50.0, 150.0);
+        let healthy = !lost && rtt_ms < 35.0 && input_p95_ms < 60.0;
+        // The first refresh after an idle desktop includes the idle time.
+        // A display gap alone neither confirms nor disproves network recovery.
+        if self.limited && healthy && gap_ms >= gap_limit { return false; }
+        let change = if self.limited { healthy } else { lost || slow };
+        if !active || !change {
+            self.consecutive = 0;
+            return false;
+        }
+        self.consecutive += 1;
+        // Changing the stream size costs a keyframe, so do not switch
+        // on an isolated gap or immediately undo a successful downshift.
+        let required = if self.limited { 15 } else { 2 };
+        if self.consecutive < required { return false; }
+        self.limited = !self.limited;
+        self.consecutive = 0;
+        true
+    }
 }
 
 struct VdispCache {
@@ -698,7 +753,12 @@ pub fn line_used(relay_only: bool, save: bool) {
 
 fn send(s: &State) {
     if let Some(c) = &s.ctrl {
-        let _ = c.send(Msg::Quality(s.choice.quality(s.screen)));
+        let q = s.choice.quality(s.screen);
+        #[cfg(windows)]
+        let q = if s.network.limited {
+            Quality { short: 1080, kbps: 10_000, ..q }
+        } else { q };
+        let _ = c.send(Msg::Quality(q));
     }
 }
 
@@ -799,8 +859,36 @@ impl QualitySession {
         let screen = screen_at_pointer();
         log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
         *session.state.lock().unwrap() =
-            Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
+            Some(State {
+                device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None,
+                #[cfg(windows)]
+                network: NetworkFit::default(),
+            });
         session
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset_network_fit(&self) {
+        if let Some(s) = self.state.lock().unwrap().as_mut() {
+            s.network = NetworkFit::default();
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn observe_playback(&self, sample: PlaybackSample) {
+        let mut g = self.state.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        if s.choice.res != Res::Auto || s.choice.mbps != 0 || s.choice.sharp { return; }
+        let Some(((w, h), stream)) = s.streaming else { return };
+        // Do not reset a lower tier selected by the host's own AutoSize.
+        if w.min(h) < 1080 || (!s.network.limited && (w.min(h) == 1080 || stream.max_kbps <= 10_000)) {
+            s.network.consecutive = 0;
+            return;
+        }
+        if s.network.observe(sample) {
+            log!("picture: temporary network limit {}", if s.network.limited { "1080p, 10 Mbps" } else { "off" });
+            send(s);
+        }
     }
 
     /// Where to send later choices.
@@ -919,6 +1007,8 @@ impl QualitySession {
         if s.choice == before {
             return;
         }
+        #[cfg(windows)]
+        { s.network = NetworkFit::default(); }
         log!("picture: {:?}", s.choice);
         if s.save
             && let Err(e) = store(&self.prefs, &s.device, &s.choice)
@@ -974,6 +1064,8 @@ impl QualitySession {
         let before = s.choice.quality(s.screen);
         s.screen = screen;
         if s.choice.quality(screen) != before {
+            #[cfg(windows)]
+            { s.network = NetworkFit::default(); }
             log!("picture: now on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
             send(s);
         }
@@ -997,6 +1089,8 @@ impl QualitySession {
         s.choice.fps = want.fps;
         s.choice.mbps = want.mbps;
         s.choice.sharp = want.sharp;
+        #[cfg(windows)]
+        { s.network = NetworkFit::default(); }
         log!("picture: the same as the other windows: {:?}", s.choice);
         send(s);
         true
@@ -1036,6 +1130,94 @@ impl QualitySession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn network_fit_ignores_idle_views_and_recovers_only_after_sustained_good_delivery() {
+        let mut fit = NetworkFit::default();
+        let poor = PlaybackSample { ready: 120, shown: 43, lost: false, gap_ms: 156.0, rtt_ms: 91.0, input_p95_ms: 93.0 };
+        let good = PlaybackSample { ready: 120, shown: 114, lost: false, gap_ms: 23.0, rtt_ms: 7.0, input_p95_ms: 11.0 };
+        for sample in [
+            PlaybackSample { ready: 3, shown: 1, gap_ms: 900.0, ..poor },
+            PlaybackSample { shown: 0, ..poor },
+            PlaybackSample { rtt_ms: 4.0, input_p95_ms: 8.0, ..poor },
+            PlaybackSample { shown: 118, ..poor },
+        ] {
+            assert!(!fit.observe(poor));
+            assert!(!fit.observe(sample));
+            assert!(!fit.limited);
+        }
+        assert!(!fit.observe(poor));
+        assert!(fit.observe(poor));
+        assert!(fit.limited);
+        for _ in 0..14 { assert!(!fit.observe(good)); }
+        assert!(!fit.observe(poor));
+        for _ in 0..14 { assert!(!fit.observe(good)); }
+        assert!(fit.observe(good));
+        assert!(!fit.limited);
+        for fps in [20, 30] {
+            let mut fit = NetworkFit { limited: true, ..Default::default() };
+            let smooth = PlaybackSample { ready: fps, shown: fps, gap_ms: 2000.0 / fps as f64, ..good };
+            for _ in 0..14 {
+                assert!(!fit.observe(smooth));
+                assert!(!fit.observe(PlaybackSample { ready: 0, shown: 0, ..good }));
+                assert!(!fit.observe(PlaybackSample { gap_ms: 1100.0, ..smooth }));
+            }
+            assert!(fit.observe(smooth));
+            assert!(!fit.limited);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_fit_preserves_manual_choices_fps_and_the_profile() {
+        let prefs = std::env::temp_dir().join(format!("rc-fit-{}", iroh::SecretKey::generate().public()));
+        let session = QualitySession::at(prefs.clone(), "peer", Some(120), None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.connect(tx);
+        session.follow_screen(Screen { size: (2560, 1600), hz: 165, dpi_percent: 150 });
+        while rx.try_recv().is_ok() {}
+        let stream = Streaming { fps: 120, max_kbps: 55_900, ..Default::default() };
+        session.set_streaming((2560, 1600), stream);
+        let loss = PlaybackSample { ready: 60, shown: 55, lost: true, gap_ms: 400.0, rtt_ms: 20.0, input_p95_ms: 45.0 };
+        let original = session.choice();
+        for _ in 0..4 { session.observe_playback(loss); }
+        assert_eq!(rx.try_recv().unwrap(), Msg::Quality(Quality {
+            short: 1080, kbps: 10_000, ..original.quality(session.screen())
+        }));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.choice(), original);
+        for custom in [
+            Choice { res: Res::Native, ..original },
+            Choice { mbps: 20, ..original },
+            Choice { sharp: true, ..original },
+        ] {
+            session.choose(|c| *c = custom);
+            assert_eq!(rx.try_recv().unwrap(), Msg::Quality(custom.quality(session.screen())));
+            for _ in 0..3 { session.observe_playback(loss); }
+            assert!(rx.try_recv().is_err());
+        }
+        session.choose(|c| *c = original);
+        assert_eq!(rx.try_recv().unwrap(), Msg::Quality(original.quality(session.screen())));
+        session.observe_playback(loss);
+        session.reset_network_fit();
+        session.observe_playback(loss);
+        session.set_streaming((1920, 1080), stream);
+        session.observe_playback(loss);
+        assert!(rx.try_recv().is_err());
+        session.set_streaming((2560, 1600), stream);
+        session.observe_playback(loss);
+        session.observe_playback(loss);
+        assert!(matches!(rx.try_recv(), Ok(Msg::Quality(Quality { short: 1080, .. }))));
+        session.set_streaming((1280, 720), stream);
+        for _ in 0..16 {
+            session.observe_playback(PlaybackSample { lost: false, gap_ms: 20.0, ..loss });
+        }
+        assert!(rx.try_recv().is_err());
+        session.follow_screen(Screen { size: (1280, 720), hz: 60, dpi_percent: 100 });
+        assert_eq!(rx.try_recv().unwrap(), Msg::Quality(original.quality(session.screen())));
+        assert!(!prefs.exists());
+    }
 
     #[test]
     fn follow_vdisplay_spec_preserves_high_dpi_aspect_and_orientation() {

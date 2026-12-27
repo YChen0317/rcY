@@ -331,6 +331,9 @@ pub(super) async fn stats_loop(
         if conn_id != last_conn_id {
             last_conn_id = conn_id;
             session_epoch += 1;
+            // The reconnect Hello carries the unmodified menu selection.
+            #[cfg(windows)]
+            crate::quality::current().reset_network_fit();
         }
         let reconnecting = sh.reconnecting.load(Ordering::Relaxed) || match conn.close_reason() {
             Some(reason) if privacy_rebind(&reason) || rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() => true,
@@ -398,6 +401,15 @@ pub(super) async fn stats_loop(
         #[cfg(not(windows))]
         let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
         let paused = sh.paused.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        crate::quality::current().observe_playback(crate::quality::PlaybackSample {
+            ready: if paused || !(750..=1500).contains(&window_ms) { 0 } else { k.ready_frames },
+            shown: r.presented,
+            lost: k.lost > k.queue_overflows,
+            gap_ms: r.max_gap_ms,
+            rtt_ms: path_rtt,
+            input_p95_ms: in95,
+        });
         let first_frame = *sh.startup.first_frame.lock().unwrap();
         let degraded = paused
             || path == net::PathKind::Public
