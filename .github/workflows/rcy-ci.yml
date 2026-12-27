@@ -72,8 +72,8 @@ jobs:
       - name: Test desktop and display regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
+            release:: update:: rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::host::tests lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \
             video_tx:: video_rx:: pipeline_core:: wgc:: \
@@ -118,8 +118,8 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           cargo test --locked -p remote-control --bin remote-control -- \
-            release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
+            release:: update:: rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \
             video_tx:: video_rx:: pipeline_core:: wgc:: \
