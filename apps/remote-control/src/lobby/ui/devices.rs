@@ -1,5 +1,15 @@
 use super::*;
 
+/// An expanded explanation belongs to one outage, not to the device forever.
+pub(super) fn active_route_error(
+    open: Option<EndpointId>,
+    devs: &[Dev],
+    sessions: &std::collections::BTreeMap<EndpointId, (String, SessionInfo)>,
+) -> Option<EndpointId> {
+    open.filter(|id| !sessions.contains_key(id)
+        && devs.iter().any(|d| d.id == *id && d.status == Status::Unreachable && d.ask == Ask::None))
+}
+
 pub(super) fn ago(s: u64) -> String {
     if is_en() {
         match s {
@@ -969,6 +979,7 @@ impl App {
             }
 
             let sessions = self.b.sessions();
+            self.why = active_route_error(self.why, &snap.devs, &sessions);
             let at_own_relay = snap.relays.iter().any(|r| matches!(r.state.as_str(), "home" | "on"));
             let active_group = self.active_group.clone();
             type Kind = (&'static str, &'static str, fn(&Dev) -> bool, bool);
@@ -1599,6 +1610,7 @@ impl App {
         let to_settings = next(&mut child, DevBtn::new(tr("去设置", "Go to Settings"), DevLook::Normal, 32.0, 13.0, 14.0), "settings");
         dev_transform_since(&child, mark, egui::emath::TSTransform::from_translation(vec2(0.0, -8.0 * (1.0 - e))), false);
         if retry {
+            self.why = None;
             self.b.act(&format!("retry\t{}", d.id));
         }
         if check {

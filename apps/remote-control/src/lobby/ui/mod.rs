@@ -1035,6 +1035,7 @@ impl App {
         if self.page != page {
             if page != Page::Devices {
                 self.renaming = None;
+                self.why = None;
             }
             #[cfg(any(windows, target_os = "linux"))]
             if page != Page::Plugins
@@ -1426,6 +1427,24 @@ mod tests {
             version: String::new(),
             group: String::new(),
         }
+    }
+
+    #[test]
+    fn route_explanation_does_not_reopen_after_recovery() {
+        let mut d = test_device(false, Status::Unreachable);
+        let mut open = Some(d.id);
+        let sessions = std::collections::BTreeMap::new();
+        let refresh = |open, d: &Dev| active_route_error(open, std::slice::from_ref(d), &sessions);
+        assert_eq!(refresh(open, &d), open);
+        assert_eq!(active_route_error(open, &[], &sessions), None);
+        d.status = Status::Online { path: PathKind::Direct, rtt_ms: 1.0 };
+        open = refresh(open, &d);
+        assert_eq!(open, None);
+        d.status = Status::Unreachable;
+        assert_eq!(refresh(open, &d), None);
+        let session = SessionInfo { state: SessionState::Connected, since: Instant::now(), route: None };
+        let active = [(d.id, (d.name.clone(), session))].into();
+        assert_eq!(active_route_error(Some(d.id), &[d], &active), None);
     }
 
     #[test]
