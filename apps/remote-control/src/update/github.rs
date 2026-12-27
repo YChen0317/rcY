@@ -45,13 +45,22 @@ impl Platform {
         }
     }
 
-    fn package(self, version: &str) -> String {
+    // Prefer the versioned download, while still accepting the old release
+    // layout. Windows swaps the executable even for a Setup installation.
+    fn packages(self, version: &str) -> [String; 2] {
+        let prefix = format!("rcY-v{version}");
         match self {
-            Self::Windows => "remote-control.exe".into(),
-            Self::Mac(arch) => format!("remote-control-macos-{arch}.zip"),
+            Self::Windows => [format!("{prefix}-windows-x64.exe"), "remote-control.exe".into()],
+            Self::Mac(arch) => {
+                let cpu = if arch == "x86_64" { "x64" } else { arch };
+                [format!("{prefix}-macos-{cpu}.zip"), format!("remote-control-macos-{arch}.zip")]
+            }
             Self::Linux(arch, legacy) => {
                 let suffix = if legacy { "-legacy" } else { "" };
-                format!("remote-control-desktop_{version}_{arch}{suffix}.deb")
+                [
+                    format!("{prefix}-linux-{arch}-desktop{suffix}.deb"),
+                    format!("remote-control-desktop_{version}_{arch}{suffix}.deb"),
+                ]
             }
         }
     }
@@ -103,13 +112,14 @@ fn consider(best: &mut Option<Candidate>, release: Release, platform: Platform, 
     {
         return;
     }
-    let name = platform.package(version);
-    let Some(asset) = release.assets.iter().find(|a| a.name == name && a.state == "uploaded") else { return };
+    let Some(asset) = platform.packages(version).iter().find_map(|name| {
+        release.assets.iter().find(|a| a.name == *name && a.state == "uploaded")
+    }) else { return };
     *best = Some(Candidate {
         version: version.to_owned(),
         tag: release.tag_name,
         notes: release.body.unwrap_or_default(),
-        name,
+        name: asset.name.clone(),
         size: asset.size,
         sha256: asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).unwrap_or_default().to_owned(),
     });
@@ -458,6 +468,32 @@ mod tests {
             }
             consider(&mut best, release(tag, false, name), platform, Channel::Stable, "0.1.2");
             assert_eq!(best.unwrap().name, name);
+        }
+    }
+
+    #[test]
+    fn versioned_assets_match_the_release_workflow_and_keep_the_download_tag() {
+        for (platform, tag, suffix) in [
+            (Platform::Windows, "pc-v0.2.0-rc.1", "windows-x64.exe"),
+            (Platform::Mac("arm64"), "v0.2.0-rc.1", "macos-arm64.zip"),
+            (Platform::Mac("x86_64"), "macos-v0.2.0-rc.1", "macos-x64.zip"),
+            (Platform::Linux("arm64", false), "linux-v0.2.0-rc.1", "linux-arm64-desktop.deb"),
+            (Platform::Linux("amd64", true), "v0.2.0-rc.1", "linux-amd64-desktop-legacy.deb"),
+        ] {
+            let name = format!("rcY-v0.2.0-rc.1-{suffix}");
+            let mut best = None;
+            let mut r = release(tag, true, "rcY-v0.2.0-rc.1-windows-x64-setup.exe");
+            r.assets.extend(release(tag, true, &format!("rcY-v0.2.0-{suffix}")).assets);
+            r.assets.extend(release(tag, true, "rcY-v0.2.0-rc.1-linux-amd64-desktop.deb").assets);
+            consider(&mut best, r, platform, Channel::PreRelease, "0.1.2");
+            assert!(best.is_none());
+
+            let mut r = release(tag, true, &platform.packages("0.2.0-rc.1")[1]);
+            r.assets.extend(release(tag, true, &name).assets);
+            consider(&mut best, r, platform, Channel::PreRelease, "0.1.2");
+            let update = best.unwrap();
+            assert_eq!(update.url(&update.name), format!("{GITHUB_URL}/releases/download/{tag}/{name}"));
+            verify_checksums(&update, format!("{}  {name}\n", update.sha256).as_bytes()).unwrap();
         }
     }
 

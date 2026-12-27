@@ -87,13 +87,27 @@ fn check_signature(app: &Path) -> Result<()> {
     Ok(())
 }
 
+// Only rename the outer bundle in the private staging directory. The
+// installed path, signed Contents and legacy archive layout stay unchanged.
+fn staged_bundle(dir: &Path, version: &str) -> Result<PathBuf> {
+    let versioned = dir.join(format!("rcY-v{version}.app"));
+    let app = dir.join(APP);
+    if versioned.try_exists()? {
+        identity(&versioned)?;
+        ensure!(!app.try_exists()?, "ambiguous macOS update");
+        fs::rename(versioned, &app)?;
+    }
+    identity(&app)?;
+    Ok(app)
+}
+
 /// Called off the UI thread after verifying the release archive's digest.
 pub(crate) fn prepare(zip: &Path, version: &str) -> Result<Prepared> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let mut update = Prepared::new(bundle(&exe)?.to_path_buf())?;
     check_plist(&update.target, super::APP_VERSION)?;
-    let app = update.dir.path().join(APP);
     run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(zip).arg(update.dir.path()))?;
+    let app = staged_bundle(update.dir.path(), version)?;
     let bin = app.join(EXE);
     ensure!(bin.canonicalize()? == bin, "unexpected link in macOS update");
     check_plist(&app, version)?;
@@ -206,6 +220,24 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versioned_and_legacy_archives_stage_under_the_same_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let versioned = dir.join("rcY-v0.2.0-rc.1.app");
+        fs::create_dir(&versioned)?;
+        let original = identity(&versioned)?;
+        assert!(staged_bundle(dir, "0.2.0").is_err());
+        let app = staged_bundle(dir, "0.2.0-rc.1")?;
+        assert_eq!(app, dir.join(APP));
+        assert_eq!(identity(&app)?, original);
+        assert_eq!(staged_bundle(dir, "0.2.0-rc.1")?, app);
+        fs::create_dir(&versioned)?;
+        assert!(staged_bundle(dir, "0.2.0-rc.1").is_err());
+        assert_eq!(identity(&app)?, original);
+        Ok(())
+    }
 
     #[test]
     fn relaunch_preserves_device_key_and_lobby_options() -> Result<()> {
