@@ -11,6 +11,7 @@
 
 ## 2. 验收演练产物
 
+- [ ] 在干净的 Windows 10 / 11 x64 上核对安装版 `rcY-v<版本>-windows-x64-setup.exe` 和便携版各自的摘要。安装后从开始菜单启动，确认服务默认关闭。启用服务并配对，覆盖升级后核对应用版本、设备 ID、配对、设置、服务路径及开机选项，重连桌面。再从系统设置卸载，确认快捷方式、程序和对应服务已移除，用户数据和独立便携版保留。
 - [ ] 下载 `rcy-release-bundle` 并解压。在 `release-dist` 目录执行 `sha256sum --check --strict SHA256SUMS`，macOS 可用 `shasum -a 256 -c SHA256SUMS`。核对 `release-notes.md` 描述当前版本和签名状态。
 - [ ] Windows x64 的 `remote-control.exe` 未签 Authenticode。验证启动、`--version`、普通模式、安装服务、重启和卸载。macOS ARM64 的 `remote-control-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict "Remote Control.app"`，核对首次授权、重新启动及权限被撤回的提示。
 - [ ] 检查 macOS 的 `Contents/Info.plist`。核对 `CFBundleShortVersionString`、`RCYFullVersion` 与命令行均为 `0.1.2`，内部构建号 `CFBundleVersion` 为 `2.1.2`。

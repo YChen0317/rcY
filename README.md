@@ -30,6 +30,8 @@ Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远
 
 ## 快速上手
 
+**Windows 10 / 11 x64** 可选两种下载。带 `-windows-x64-setup.exe` 后缀的是安装版，需要管理员权限，从开始菜单打开 rcY。运行新版安装包即可覆盖升级。下表 Windows 一行适用于便携版。两种版本都在设置中单独启用后台服务。详见[安装和卸载](docs/RCY_MOD_GUIDE.md#windows-安裝版)。
+
 在[更新记录](CHANGELOG.md)中核对版本和功能。其他平台可按[开发指南](docs/DEVELOPMENT.md)构建。
 
 | 设备 | 安装与用途 |

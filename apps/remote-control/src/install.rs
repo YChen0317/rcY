@@ -718,6 +718,55 @@ pub fn restart_service() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum SetupAction {
+    Pause,
+    Resume,
+    Remove,
+}
+
+/// The package and a portable copy can coexist. Only manage the SCM entry
+/// pointing at this executable, without migrating legacy data or changing --key.
+pub fn setup_service(action: SetupAction) -> Result<()> {
+    require_admin()?;
+    let exe = live_exe()?;
+    let owns_service = || -> Result<bool> {
+        Ok(try_service_exe()?.is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(exe.as_os_str())))
+    };
+    if !owns_service()? {
+        return Ok(());
+    }
+    match action {
+        SetupAction::Pause => {
+            let was_running = service_running() == Some(true);
+            let stopped = stop_service_and_wait_exit().or_else(|err| {
+                // Waiting for the old process or helper can fail after SCM stopped.
+                if was_running && owns_service()? && service_running() == Some(false) {
+                    start_service_fresh().with_context(|| format!("restore service after {err:#}"))?;
+                }
+                Err(err)
+            })?;
+            if stopped.is_some() {
+                // rcY.iss resumes only a service that Setup actually stopped.
+                std::process::exit(10);
+            }
+        }
+        SetupAction::Resume => {
+            start_service_fresh()?;
+        }
+        SetupAction::Remove => {
+            let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+            let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE)?;
+            if svc.query_status()?.current_state != ServiceState::Stopped || !owns_service()? {
+                bail!("service changed during uninstall");
+            }
+            svc.delete()?;
+            remove_service_settings()?;
+        }
+    }
+    Ok(())
+}
+
 /// The lobby starts hidden in the tray at logon (`on`), or not. The lobby
 /// sets this itself: the elevated install may run as another user.
 pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
@@ -900,10 +949,15 @@ pub fn uninstall(user_key: Option<&Path>, lobby: Option<u32>) -> Result<()> {
     }
     kill_leftover_helpers(&exes, lobby);
     move_old_copies_back(&user_key)?;
+    remove_service_settings()?;
+    println!("done.");
+    Ok(())
+}
+
+fn remove_service_settings() -> Result<()> {
     restore_sas_policy()?;
     remove_firewall_rule();
     println!("  removed the firewall rule");
-    println!("done.");
     Ok(())
 }
 

@@ -30,6 +30,8 @@ On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Syn
 
 ## Quick start
 
+**Windows 10 / 11 x64** releases offer an installer ending in `-windows-x64-setup.exe`. Run it as an administrator and launch rcY from Start. Run a newer installer to upgrade in place. The Windows row below describes the portable build. Both builds let you enable the background service separately in Settings.
+
 Check the [changelog](CHANGELOG.md) and the assets for your version. For other targets, see the [build guide in Chinese](docs/DEVELOPMENT.md).
 
 | Device | Installation and use |

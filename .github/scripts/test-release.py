@@ -92,6 +92,44 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(":app:assembleDebug", str(CI["android"]))
         self.assertNotIn("ANDROID_KEYSTORE", str(CI["android"]))
 
+    def test_windows_requires_both_packages(self):
+        for workflow in (CLIENT, CI):
+            steps = workflow["windows"]["steps"]
+            build = step(workflow["windows"], "Package and test Windows installer")
+            self.assertEqual(build["shell"], "pwsh")
+            self.assertIn("package-windows.ps1", build["run"])
+            paths = [s["with"]["path"] for s in steps[steps.index(build) + 1:]
+                     if s.get("uses", "").startswith("actions/upload-artifact@")]
+            for suffix in ("remote-control.exe", "-windows-x64-setup.exe"):
+                self.assertTrue(any(suffix in path for path in paths))
+        prepare = CLIENT["prepare"]
+        download = step(prepare, "Download Windows installer")
+        self.assertLess(prepare["steps"].index(download),
+                        prepare["steps"].index(step(prepare, "Check release assets and generate checksums")))
+        self.assertEqual(download["with"]["path"], "release-dist")
+        self.assertEqual(download["if"], step(prepare, "Describe Windows downloads")["if"])
+
+        self.dist.mkdir(exist_ok=True)
+        exe = self.dist / "remote-control.exe"
+        setup = self.dist / f"rcY-v{self.version}-windows-x64-setup.exe"
+        for binary in (exe, setup):
+            binary.write_bytes(b"fixture")
+        for missing in (exe, setup):
+            missing.unlink()
+            self.execute(prepare, "Describe Windows downloads", VERSION=self.version, fail=True)
+            missing.write_bytes(b"")
+            self.execute(prepare, "Describe Windows downloads", VERSION=self.version, fail=True)
+            missing.write_bytes(b"fixture")
+        self.check_bundle(dict(WINDOWS="true", VERSION=self.version, ANDROID="false"))
+        self.execute(prepare, "Prepare release notes", VERSION=self.version)
+        self.execute(prepare, "Describe Windows downloads", VERSION=self.version)
+        notes = (self.root / "release-notes.md").read_text()
+        for term in ("安装版", setup.name, "便携版", exe.name):
+            self.assertIn(term, notes)
+        self.execute(CLIENT["publish"], "Verify prepared release")
+        setup.write_bytes(b"changed")
+        self.execute(CLIENT["publish"], "Verify prepared release", fail=True)
+
     def test_android_elf_requires_aligned_loads_in_both_apks(self):
         check = runpy.run_path(str(HERE / "verify-android-elf.py"))["check_segments"]
         aligned = "  LOAD 0x001000 0x005000 0x0 0x200 0x200 R E 0x4000\n"
