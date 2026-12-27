@@ -314,7 +314,8 @@ impl Presenter {
         }
     }
 
-    /// At most one 60 Hz interval of follow-up pictures, paced by DXGI.
+    /// Normal tail for a waitable swap chain. A measured delivery gap
+    /// can temporarily extend it in the receiver.
     pub fn burst_tail(&self) -> usize {
         if self.waitable.is_some() && self.shown && self.window.own_refresh() {
             usize::from(crate::quality::screen().hz / 60).min(3)

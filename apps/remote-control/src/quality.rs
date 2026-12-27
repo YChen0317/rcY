@@ -120,12 +120,14 @@ struct State {
 #[derive(Default)]
 struct NetworkFit {
     limited: bool,
+    starting: bool,
     consecutive: u8,
 }
 
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) struct PlaybackSample {
+    pub sent: u16,
     pub ready: u64,
     pub shown: u64,
     pub lost: bool,
@@ -136,8 +138,41 @@ pub(crate) struct PlaybackSample {
 
 #[cfg(windows)]
 impl NetworkFit {
+    fn request(&self, q: Quality) -> Quality {
+        if self.limited { Quality { short: 1080, kbps: 10_000, ..q } } else { q }
+    }
+
     fn observe(&mut self, sample: PlaybackSample) -> bool {
-        let PlaybackSample { ready, shown, lost, gap_ms, rtt_ms, input_p95_ms } = sample;
+        let PlaybackSample { sent, ready, shown, lost, gap_ms, rtt_ms, input_p95_ms } = sample;
+        // Three frame intervals at the observed rate, bounded for idle and high Hz.
+        let gap_limit = (3000.0 / ready.max(1) as f64).clamp(50.0, 150.0);
+        // A conservative first key must not strand a quiet, healthy LAN
+        // desktop at the startup size. Ping also runs on a static screen.
+        if self.starting {
+            if !lost && rtt_ms > 0.0 && rtt_ms < 35.0 && input_p95_ms < 60.0
+                && (ready < 20 || (shown > 0 && gap_ms < gap_limit))
+            {
+                self.consecutive += 1;
+                if self.consecutive < 3 { return false; }
+                *self = Self::default();
+                return true;
+            }
+            self.consecutive = 0;
+            // No ping sample, including during setup, is not proof of congestion.
+            if !lost { return false; }
+            self.starting = false;
+        }
+        // A lost reference can stop delivery entirely while the host is
+        // still sending. Don't wait for 20 ready frames in that case.
+        // Require transport loss and high latency with either an active
+        // sender or a long stall visible to the user.
+        if !self.limited && lost && (sent >= 10 || (shown > 0 && gap_ms >= 400.0)) && ready < 20
+            && (rtt_ms >= 80.0 || input_p95_ms >= 160.0)
+        {
+            self.limited = true;
+            self.consecutive = 0;
+            return true;
+        }
         // Static and minimized desktops also have long gaps. Require
         // active video and corroborating transport evidence.
         let active = ready >= 20 && shown > 0;
@@ -146,7 +181,6 @@ impl NetworkFit {
         // Lower frame rates have wider normal gaps. Idle seconds do not
         // prove recovery, but need not erase earlier healthy playback.
         if self.limited && !active && !lost { return false; }
-        let gap_limit = (3000.0 / ready.max(1) as f64).clamp(50.0, 150.0);
         let healthy = !lost && rtt_ms < 35.0 && input_p95_ms < 60.0;
         // The first refresh after an idle desktop includes the idle time.
         // A display gap alone neither confirms nor disproves network recovery.
@@ -755,9 +789,7 @@ fn send(s: &State) {
     if let Some(c) = &s.ctrl {
         let q = s.choice.quality(s.screen);
         #[cfg(windows)]
-        let q = if s.network.limited {
-            Quality { short: 1080, kbps: 10_000, ..q }
-        } else { q };
+        let q = s.network.request(q);
         let _ = c.send(Msg::Quality(q));
     }
 }
@@ -868,6 +900,25 @@ impl QualitySession {
     }
 
     #[cfg(windows)]
+    pub(crate) fn initial_lan_quality(&self, q: Quality, rtt_ms: f64) -> Quality {
+        // At high refresh rates a large initial key can fill the link
+        // before there is any playback feedback. Only start smaller on
+        // automatic large displays if the LAN handshake already took
+        // longer than a frame. Manual choices take precedence.
+        if !q.auto_fps || q.fps < 100 || q.fit_w.min(q.fit_h) < 1440 || q.short != 0
+            || q.kbps != 0 || q.yuv444 || !rtt_ms.is_finite() || rtt_ms * f64::from(q.fps) < 1000.0
+        {
+            return q;
+        }
+        let mut g = self.state.lock().unwrap();
+        let Some(s) = g.as_mut() else { return q };
+        if s.choice.quality(s.screen) != q { return s.choice.quality(s.screen); }
+        s.network = NetworkFit { limited: true, starting: true, consecutive: 0 };
+        log!("picture: starting automatic high-refresh LAN stream at 1080p, 10 Mbps ({rtt_ms:.1} ms RTT)");
+        s.network.request(q)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn reset_network_fit(&self) {
         if let Some(s) = self.state.lock().unwrap().as_mut() {
             s.network = NetworkFit::default();
@@ -881,7 +932,9 @@ impl QualitySession {
         if s.choice.res != Res::Auto || s.choice.mbps != 0 || s.choice.sharp { return; }
         let Some(((w, h), stream)) = s.streaming else { return };
         // Do not reset a lower tier selected by the host's own AutoSize.
-        if w.min(h) < 1080 || (!s.network.limited && (w.min(h) == 1080 || stream.max_kbps <= 10_000)) {
+        if (w.min(h) < 1080 && !s.network.starting)
+            || (!s.network.limited && (w.min(h) == 1080 || stream.max_kbps <= 10_000))
+        {
             s.network.consecutive = 0;
             return;
         }
@@ -1133,10 +1186,67 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn high_refresh_lan_start_preserves_choices_and_recovers_on_a_quiet_screen() {
+        let prefs = std::env::temp_dir().join(format!("rc-fit-{}", iroh::SecretKey::generate().public()));
+        let session = QualitySession::at(prefs.clone(), "peer", Some(0), None);
+        let screen = Screen { size: (2560, 1600), hz: 165, dpi_percent: 150 };
+        session.follow_screen(screen);
+        let q = session.choice().quality(screen);
+        for rtt in [0.0, 1.0, 6.0, f64::NAN] {
+            assert_eq!(session.initial_lan_quality(q, rtt), q);
+        }
+        for manual in [
+            Quality { auto_fps: false, ..q }, Quality { fps: 60, ..q },
+            Quality { fit_h: 1080, ..q }, Quality { short: 1440, ..q },
+            Quality { yuv444: true, ..q }, Quality { kbps: 5000, ..q },
+        ] {
+            assert_eq!(session.initial_lan_quality(manual, 25.0), manual);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.connect(tx);
+        for size in [(1728, 1080), (1280, 720)] {
+            assert_eq!(session.initial_lan_quality(q, 25.0), Quality { short: 1080, kbps: 10_000, ..q });
+            session.set_streaming(size, Streaming { fps: 60, max_kbps: 10_000, ..Default::default() });
+            let idle = PlaybackSample { sent: 0, ready: 0, shown: 0, lost: false, gap_ms: 0.0,
+                rtt_ms: 8.0, input_p95_ms: 10.0 };
+            session.observe_playback(PlaybackSample { rtt_ms: 25.0, input_p95_ms: f64::NAN, ..idle });
+            session.observe_playback(idle);
+            session.observe_playback(idle);
+            assert!(rx.try_recv().is_err());
+            session.observe_playback(idle);
+            assert_eq!(rx.try_recv().unwrap(), Msg::Quality(q));
+        }
+        assert!(!prefs.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_fit_catches_a_stalled_reference_chain_even_without_presentations() {
+        // Two 120 Hz sessions lost a reference and showed no pictures for
+        // 4.65 s and 2.00 s. The host was still encoding at the start of loss.
+        for (sent, rtt_ms, input_p95_ms) in [(49, 185.5, 723.5), (13, 244.6, 1154.0)] {
+            let stall = PlaybackSample { sent, ready: 0, shown: 0, lost: true, gap_ms: 0.0, rtt_ms, input_p95_ms };
+            let mut fit = NetworkFit::default();
+            for non_stall in [
+                PlaybackSample { sent: 0, ..stall },
+                PlaybackSample { sent: 5, ..stall },
+                PlaybackSample { lost: false, ..stall },
+                PlaybackSample { rtt_ms: 4.0, input_p95_ms: 12.0, ..stall },
+            ] {
+                assert!(!fit.observe(non_stall));
+            }
+            assert!(fit.observe(stall));
+            assert!(fit.limited);
+            assert!(!fit.observe(stall));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn network_fit_ignores_idle_views_and_recovers_only_after_sustained_good_delivery() {
         let mut fit = NetworkFit::default();
-        let poor = PlaybackSample { ready: 120, shown: 43, lost: false, gap_ms: 156.0, rtt_ms: 91.0, input_p95_ms: 93.0 };
-        let good = PlaybackSample { ready: 120, shown: 114, lost: false, gap_ms: 23.0, rtt_ms: 7.0, input_p95_ms: 11.0 };
+        let poor = PlaybackSample { sent: 120, ready: 120, shown: 43, lost: false, gap_ms: 156.0, rtt_ms: 91.0, input_p95_ms: 93.0 };
+        let good = PlaybackSample { sent: 120, ready: 120, shown: 114, lost: false, gap_ms: 23.0, rtt_ms: 7.0, input_p95_ms: 11.0 };
         for sample in [
             PlaybackSample { ready: 3, shown: 1, gap_ms: 900.0, ..poor },
             PlaybackSample { shown: 0, ..poor },
@@ -1158,6 +1268,11 @@ mod tests {
         for fps in [20, 30] {
             let mut fit = NetworkFit { limited: true, ..Default::default() };
             let smooth = PlaybackSample { ready: fps, shown: fps, gap_ms: 2000.0 / fps as f64, ..good };
+            let mut start = NetworkFit { limited: true, starting: true, consecutive: 0 };
+            assert!(!start.observe(smooth));
+            assert!(!start.observe(smooth));
+            assert!(start.observe(smooth));
+            assert!(!start.limited);
             for _ in 0..14 {
                 assert!(!fit.observe(smooth));
                 assert!(!fit.observe(PlaybackSample { ready: 0, shown: 0, ..good }));
@@ -1179,7 +1294,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
         let stream = Streaming { fps: 120, max_kbps: 55_900, ..Default::default() };
         session.set_streaming((2560, 1600), stream);
-        let loss = PlaybackSample { ready: 60, shown: 55, lost: true, gap_ms: 400.0, rtt_ms: 20.0, input_p95_ms: 45.0 };
+        let loss = PlaybackSample { sent: 60, ready: 60, shown: 55, lost: true, gap_ms: 400.0, rtt_ms: 20.0, input_p95_ms: 45.0 };
         let original = session.choice();
         for _ in 0..4 { session.observe_playback(loss); }
         assert_eq!(rx.try_recv().unwrap(), Msg::Quality(Quality {

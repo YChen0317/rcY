@@ -44,6 +44,9 @@ const FRAME_QUEUE_CAP: usize = 8;
 const BURST_WINDOW: Duration = Duration::from_millis(32);
 // Wi-Fi delivered 97 pictures within one such window at 120 fps (#18).
 const BURST_FRAME_CAP: usize = 128;
+// On jittery links, 8–10 pictures often arrive together after 70–100 ms
+// of silence. Use at most half a 100 ms gap for follow-up refreshes.
+const PACED_BURST: Duration = Duration::from_millis(50);
 const FRAME_QUEUE_BYTE_CAP: usize = 8 * 1024 * 1024;
 
 /// Wakeable queue between `video_rx::run` and `view::render_loop`: lets window
@@ -61,6 +64,8 @@ struct FrameQueueState {
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
     burst_until: Option<Instant>,
+    last_push: Option<Instant>,
+    pace_until: Option<Instant>,
     queued_bytes: usize,
     woken: bool,
     closed: bool,
@@ -74,8 +79,13 @@ impl FrameQueueState {
         let n = self.frames.len();
         let mut take = n;
         if tail > 0 && self.frames.first().is_some_and(|f| !f.header.key) && !self.closed {
+            // Only extend the tail after the receiver actually ran dry.
+            // Ordinary arrivals or a slow renderer keep the low latency cap.
+            let burst = self.pace_until.is_some_and(|end| now < end);
+            let tail = if burst { (tail * 4).min(FRAME_QUEUE_CAP) } else { tail };
             let prefix = n.saturating_sub(tail).max(usize::from(ready.is_none()));
-            let fresh = |t| now.saturating_duration_since(t) < Duration::from_millis(16);
+            let max_age = if burst { PACED_BURST } else { Duration::from_millis(16) };
+            let fresh = |t| now.saturating_duration_since(t) < max_age;
             // The repaired predecessor can be newer than every frame behind it.
             let candidate = if prefix == 0 { ready } else { Some(self.frames[prefix - 1].complete_at) };
             if candidate.is_some_and(fresh) && self.frames[prefix..].iter().all(|f| fresh(f.complete_at)) {
@@ -107,6 +117,8 @@ impl FrameQueue {
         s.first_idr = None;
         s.frames.clear();
         s.burst_until = None;
+        s.last_push = None;
+        s.pace_until = None;
         s.queued_bytes = 0;
         s.generation
     }
@@ -141,6 +153,16 @@ impl FrameQueue {
         {
             return FramePush::DroppedPFrame;
         }
+        if f.header.key {
+            s.pace_until = None;
+        } else if let Some(prev) = s.last_push && s.frames.is_empty() {
+            let gap = now.saturating_duration_since(prev);
+            if gap >= BURST_WINDOW {
+                // A first update after idle is not evidence of jitter.
+                s.pace_until = (gap <= PACED_BURST * 4).then_some(now + PACED_BURST.min(gap / 2));
+            }
+        }
+        s.last_push = Some(now);
         // A retained picture can predate a new burst. Allow 4 ms per
         // remaining normal slot, measured from actual insertion (assembly
         // order can reverse on repair). Once full, arrivals cannot extend it.
@@ -494,6 +516,36 @@ mod tests {
         assert!(q.push(delta(13)));
         assert!(q.take_for_present(Duration::ZERO, &mut batch, 2).is_some());
         assert!(batch.iter().map(|f| f.frame).eq([13]));
+    }
+
+    #[test]
+    fn a_real_delivery_gap_only_paces_the_fresh_part_of_the_following_burst() {
+        let t = Instant::now();
+        let q = FrameQueue::default();
+        let push = |i, at| {
+            let f = Delivered { complete_at: at, ..mk_frame(i, false) };
+            assert!(matches!(q.push_at(None, f, at), FramePush::Queued));
+        };
+        let drain = |at| {
+            let mut batch = Vec::new();
+            q.inner.lock().unwrap().drain_into(&mut batch, 2, None, at);
+            batch.into_iter().map(|f| f.frame).collect::<Vec<_>>()
+        };
+        push(0, t);
+        assert_eq!(drain(t), [0]);
+        let next = t + Duration::from_millis(90);
+        for i in 1..=9 { push(i, next); }
+        assert_eq!(drain(next), [1]);
+        assert_eq!(drain(next + Duration::from_millis(24)), [2]);
+        // Do not drag a stalled renderer through the rest of the burst.
+        assert_eq!(drain(next + Duration::from_millis(51)), [3, 4, 5, 6, 7, 8, 9]);
+        let idle = next + Duration::from_secs(1);
+        for i in 10..=14 { push(i, idle); }
+        assert_eq!(drain(idle), [10, 11, 12]);
+        q.reset_generation();
+        let rejoined = idle + Duration::from_millis(70);
+        for i in 15..=19 { push(i, rejoined); }
+        assert_eq!(drain(rejoined), [15, 16, 17]);
     }
 
     #[test]

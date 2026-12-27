@@ -402,14 +402,17 @@ pub(super) async fn stats_loop(
         let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
         let paused = sh.paused.load(Ordering::Relaxed);
         #[cfg(windows)]
-        crate::quality::current().observe_playback(crate::quality::PlaybackSample {
-            ready: if paused || !(750..=1500).contains(&window_ms) { 0 } else { k.ready_frames },
-            shown: r.presented,
-            lost: k.lost > k.queue_overflows,
-            gap_ms: r.max_gap_ms,
-            rtt_ms: path_rtt,
-            input_p95_ms: in95,
-        });
+        if !paused && (750..=1500).contains(&window_ms) {
+            crate::quality::current().observe_playback(crate::quality::PlaybackSample {
+                sent: host.fps,
+                ready: k.ready_frames,
+                shown: r.presented,
+                lost: k.lost > k.queue_overflows,
+                gap_ms: r.max_gap_ms,
+                rtt_ms: path_rtt,
+                input_p95_ms: in95,
+            });
+        }
         let first_frame = *sh.startup.first_frame.lock().unwrap();
         let degraded = paused
             || path == net::PathKind::Public
