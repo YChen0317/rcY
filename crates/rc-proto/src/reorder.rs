@@ -210,7 +210,12 @@ impl Reorder {
     }
 
     fn deadline(&self, f: u32, base: Instant) -> Instant {
-        let Some(&(sent, budget)) = self.asked.get(&f) else { return base };
+        let Some(&(sent, budget)) = self.asked.get(&f) else {
+            // An outage can shrink to a repairable gap just before GAP_WAIT
+            // expires. Let the first request become due before declaring loss.
+            // Unrepairable gaps have no behind entry and keep their deadline.
+            return self.behind.get(&f).map_or(base, |t| base.max(*t + RESEND_AFTER));
+        };
         // Do not extend an existing request when RTT spikes. If it was
         // issued during a spike that has since cleared, still allow the
         // sender's short-path window before giving up.
@@ -590,6 +595,26 @@ mod tests {
         }
         assert_eq!(r.next(), Some(9));
         assert_eq!(r.resends(t + RESEND_AFTER), [9]);
+    }
+
+    #[test]
+    fn late_backfill_still_requests_the_last_hole_before_discarding_the_chain() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        r.on_shard(1, 10, t);
+        assert!(push(&mut r, 1, 10, false, t).is_empty());
+        assert!(r.resends(t + RESEND_AFTER).is_empty());
+        let fill = t + Duration::from_millis(10);
+        for id in 2..=9 {
+            r.on_shard(1, id, fill);
+            assert!(push(&mut r, 1, id, false, fill).is_empty());
+        }
+        let due = r.next_deadline(fill).unwrap().max(fill);
+        assert_eq!(r.resends(due), [1]);
+        assert_eq!(r.tick(due), None);
+        let back = due + r.rtt;
+        assert_eq!(push(&mut r, 1, 1, false, back), (1..=10).collect::<Vec<_>>());
+        assert_eq!((r.resend_saved, r.lost), (1, 0));
     }
 
     #[test]

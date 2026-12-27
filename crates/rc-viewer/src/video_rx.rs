@@ -157,6 +157,17 @@ impl Pictures {
     }
 }
 
+// When a timer fires, check for packets already buffered by QUIC before
+// discarding a partial frame or abandoning its reference chain. Do not
+// wait for another packet or let a busy path defer a timer indefinitely.
+async fn ready_batch<E>(read: impl std::future::Future<Output = Result<usize, E>>) -> Result<usize, E> {
+    tokio::select! {
+        biased;
+        result = read => result,
+        _ = std::future::ready(()) => Ok(0),
+    }
+}
+
 pub async fn run(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
@@ -177,37 +188,20 @@ pub async fn run(
     let mut prev_report_epoch: Option<u64> = None;
     let mut prev_rx_bytes = 0u64;
     let mut prev_report_at: Option<Instant> = None;
+    let mut packets = vec![Bytes::new(); 64];
+    enum Wake { Data(usize), Deadline, Report }
     loop {
         // Both timers stop while there is nothing to look for or report.
         let now = Instant::now();
-        let mut deadline = rx.ro.next_deadline(now);
-        if deadline.is_some_and(|d| d <= now) {
-            run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
-            deadline = rx.ro.next_deadline(Instant::now());
-        }
+        let deadline = rx.ro.next_deadline(now);
         let reporting = deadline.is_some() || rx.asm.has_partials();
-        tokio::select! {
-            d = conn.read_datagram() => {
-                let Ok(d) = d else { return };
-                if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    audio(d);
-                    continue;
-                }
-                if !wire::is_shard(&d) || drop_shard() {
-                    continue;
-                }
-                let now = Instant::now();
-                let ack = |a: Ack| {
-                    let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
-                };
-                rx.push(&d, now, &mut delivered, ack, &mut sample);
-                if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
-                    return;
-                }
-                if let Some((after, still)) = rx.ro.recovered.take() {
-                    sample(Sample::Recovered(after, still));
-                }
-            }
+        let wake = if deadline.is_some_and(|d| d <= now) {
+            Wake::Deadline
+        } else { tokio::select! {
+            n = conn.read_many_datagrams(&mut packets) => match n {
+                Ok(n) => Wake::Data(n),
+                Err(_) => return,
+            },
             ev = async {
                 match rx_events.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -260,13 +254,50 @@ pub async fn run(
                         rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
                     }
                 }
+                continue;
             }
-            _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {
-                run_deadline(&mut rx, &conn, &ctrl, Instant::now(), &mut sample);
+            _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => Wake::Deadline,
+            _ = tick.tick(), if reporting => Wake::Report,
+        }};
+        let count = match wake {
+            Wake::Data(n) => n,
+            // Start the reliable key handshake before reading any deltas.
+            Wake::Deadline if rx.ro.next().is_none() => 0,
+            _ => match ready_batch(conn.read_many_datagrams(&mut packets)).await {
+                Ok(n) => n,
+                Err(_) => return,
+            },
+        };
+        for packet in &mut packets[..count] {
+            let d = std::mem::take(packet);
+            if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
+                audio(d);
+                continue;
             }
-            _ = tick.tick(), if reporting => {
+            if !wire::is_shard(&d) || drop_shard() { continue; }
+            let now = Instant::now();
+            let ack = |a: Ack| {
+                let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
+            };
+            rx.push(&d, now, &mut delivered, ack, &mut sample);
+            if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
+                return;
+            }
+            if let Some((after, still)) = rx.ro.recovered.take() {
+                sample(Sample::Recovered(after, still));
+            }
+        }
+        match wake {
+            Wake::Data(_) => {}
+            Wake::Deadline => run_deadline(&mut rx, &conn, &ctrl, Instant::now(), &mut sample),
+            Wake::Report => {
                 let now = Instant::now();
                 rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
+                // Both timers may have elapsed while the reader was asleep.
+                // Register a due repair before expiring its partial shards.
+                if rx.ro.next_deadline(now).is_some_and(|d| d <= now) {
+                    run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
+                }
                 // Shards sent again must still find their frame.
                 rx.expire(now);
                 let r = rx.asm.take_report();
@@ -390,6 +421,39 @@ mod tests {
         assert_eq!((key.epoch, key.frame), (epoch, 10));
         assert_eq!(rx.ro.key_decoded(epoch, 10), Some(Msg::KeyReady { epoch, frame: 10 }));
         epoch
+    }
+
+    #[test]
+    fn queued_repair_precedes_a_late_timeout_without_waiting_for_new_packets() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let t = Instant::now();
+        let mut rx = Pictures::new();
+        start_epoch(&mut rx, t);
+        rx.ro.rtt = Duration::from_millis(10);
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 11 };
+        let layout = ShardLayout::new(h.to_bytes().len() + 12, 1200);
+        let mut enc = FrameEncoder::new();
+        let mut packet = |f| {
+            let encoded = enc.encode_frame_parts_with_layout(f, 0, &h.to_bytes(), &[1; 12], layout);
+            Bytes::copy_from_slice(encoded.iter().next().unwrap())
+        };
+        let mut out = Vec::new();
+        rx.push(&packet(12), t, &mut out, |_| {}, &mut |_| {});
+        assert_eq!(rx.ro.resends(t + Duration::from_millis(3)), [11]);
+        let wake = t + Duration::from_millis(79);
+        assert!(rx.ro.next_deadline(wake).unwrap() < wake);
+        // A repair reached the socket before the reader was scheduled again.
+        let mut buf = [Bytes::new()];
+        let n = rt.block_on(ready_batch(async {
+            buf[0] = packet(11);
+            Ok::<_, ()>(1)
+        })).unwrap();
+        for d in &buf[..n] { rx.push(d, wake, &mut out, |_| {}, &mut |_| {}); }
+        assert_eq!(rx.ro.tick(wake), None);
+        assert_eq!(out.iter().map(|d| d.frame).collect::<Vec<_>>(), [11, 12]);
+        assert_eq!((rx.ro.lost, rx.ro.resend_saved), (0, 1));
+        assert_eq!(rt.block_on(ready_batch(std::future::pending::<Result<usize, ()>>())), Ok(0));
+        assert_eq!(rt.block_on(ready_batch(std::future::ready(Err("closed")))), Err("closed"));
     }
 
     #[test]
