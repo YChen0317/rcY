@@ -6,13 +6,14 @@ enum UpdateChannel: String, Sendable {
 }
 
 struct AppReleaseInfo: Equatable, Sendable {
-    static let packageName = "remote-control-ios-unsigned.ipa"
+    static let legacyPackageName = "remote-control-ios-unsigned.ipa"
 
     let tag: String
     let version: String
     let notes: String
     let htmlURL: URL
     let packageURL: URL
+    var packageName: String { packageURL.lastPathComponent }
     let size: Int64
     let digest: String?
     let checksumsURL: URL?
@@ -27,9 +28,9 @@ struct AppReleaseInfo: Equatable, Sendable {
         guard let digest, digest.hasPrefix("sha256:") else { return nil }
         let expected = String(digest.dropFirst("sha256:".count)).lowercased()
         guard Self.validSHA256(expected) else { return nil }
-        let matches = manifest.split(whereSeparator: \.isNewline).filter { $0.hasSuffix("  " + Self.packageName) }
+        let matches = manifest.split(whereSeparator: \.isNewline).filter { $0.hasSuffix("  " + packageName) }
         guard matches.count == 1, let line = matches.first else { return nil }
-        let hash = line.dropLast(2 + Self.packageName.count).lowercased()
+        let hash = line.dropLast(2 + packageName.count).lowercased()
         return hash == expected ? hash : nil
     }
 }
@@ -156,7 +157,8 @@ enum AppUpdateParser {
                   channel == .prerelease || (!release.prerelease && prereleaseIds(version).isEmpty),
                   compareVersions(version, currentVersion) > 0,
                   let assets = release.assets,
-                  let package = assets.first(where: { $0.name == AppReleaseInfo.packageName }),
+                  let package = assets.first(where: { $0.name == "rcY-v\(version)-ios-arm64-unsigned.ipa" })
+                      ?? assets.first(where: { $0.name == AppReleaseInfo.legacyPackageName }),
                   (1...512 * 1024 * 1024).contains(package.size),
                   let page = URL(string: "https://github.com/YChen0317/rcY/releases/tag/\(tag)"),
                   let link = release.htmlURL.flatMap(URL.init(string:)), link.scheme == page.scheme,

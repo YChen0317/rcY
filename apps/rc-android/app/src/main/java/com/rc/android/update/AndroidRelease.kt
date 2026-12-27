@@ -14,7 +14,7 @@ internal fun blocksInstall(phase: SessionPhase, transfers: Int): Boolean =
 
 internal const val RELEASES_API = "https://api.github.com/repos/YChen0317/rcY/releases"
 private const val DOWNLOAD = "https://github.com/YChen0317/rcY/releases/download"
-private const val APK = "remote-control.apk"
+private const val LEGACY_APK = "remote-control.apk"
 private const val MANIFEST = "latest.json"
 private val releaseVersion = Regex("""(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?""")
 
@@ -32,13 +32,14 @@ internal data class AndroidRelease(
     val tag: String,
     val version: String,
     val code: Long,
+    val apkName: String,
     val size: Long,
     val notes: String,
 ) {
     val manifestUrl get() = "$DOWNLOAD/$tag/$MANIFEST"
 
     fun bind(manifest: UpdateManifest): UpdateManifest {
-        val apk = "$DOWNLOAD/$tag/$APK"
+        val apk = "$DOWNLOAD/$tag/$apkName"
         check(manifest.version == version && manifest.code == code && manifest.size == size && apk in manifest.urls) {
             "发布版本与 Android 清单不一致"
         }
@@ -69,18 +70,22 @@ internal fun newestRelease(
         val code = versionCode(version, base) ?: continue
         if (code <= (best?.code ?: currentCode)) continue
         val assets = release.getJSONArray("assets")
-        var size = 0L
+        val apk = "rcY-v$version-android-arm64.apk"
+        var versionedSize = 0L
+        var legacySize = 0L
         var hasManifest = false
         for (j in 0 until assets.length()) {
             val asset = assets.getJSONObject(j)
             if (asset.optString("state") != "uploaded") continue
             when (asset.optString("name")) {
-                APK -> size = asset.optLong("size")
+                apk -> versionedSize = asset.optLong("size")
+                LEGACY_APK -> legacySize = asset.optLong("size")
                 MANIFEST -> hasManifest = true
             }
         }
+        val (name, size) = if (versionedSize > 0) apk to versionedSize else LEGACY_APK to legacySize
         if (hasManifest && size > 0) {
-            best = AndroidRelease(tag, version, code, size, release.optString("body"))
+            best = AndroidRelease(tag, version, code, name, size, release.optString("body"))
         }
     }
     return best

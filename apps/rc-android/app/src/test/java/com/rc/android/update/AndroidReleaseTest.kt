@@ -86,6 +86,27 @@ class AndroidReleaseTest {
     }
 
     @Test
+    fun versionedApkUsesFullVersionAndOriginalTagAndDoesNotFallBackToAnotherAsset() {
+        for (tag in listOf("v0.2.0", "android-v0.2.0-rc.1")) {
+            val version = tag.substringAfter('v')
+            val name = "rcY-v$version-android-arm64.apk"
+            val url = "https://github.com/YChen0317/rcY/releases/download/$tag/$name"
+            val current = release(tag)
+            current.getJSONArray("assets").getJSONObject(0).put("name", name)
+            val newer = release("v0.3.0")
+            newer.getJSONArray("assets").getJSONObject(0).put("name", name)
+            val pages = sequenceOf(JSONArray().put(current).put(newer))
+            val selected = checkNotNull(newestRelease(pages, UpdateChannel.PreRelease, base, 0))
+            assertEquals(tag, selected.tag)
+            val manifest = UpdateManifest(version, selected.code, "a".repeat(64), 123, "", listOf(url))
+            assertEquals(listOf(url), selected.bind(manifest).urls)
+            assertThrows(IllegalStateException::class.java) {
+                selected.bind(manifest.copy(urls = listOf(url.replace(name, "remote-control.apk"))))
+            }
+        }
+    }
+
+    @Test
     fun rejectsWrongAbiTruncationAndCorruptionBeforeHandingOffTheApk() {
         val apk = Files.createTempFile("update", ".apk").toFile()
         try {

@@ -115,10 +115,30 @@ final class ParityLogicTests: XCTestCase {
         }
     }
 
+    func testVersionedIPAMatchesTheTagAndItsOwnChecksum() throws {
+        let hash = String(repeating: "a", count: 64)
+        for (tag, version) in [("v0.2.0", "0.2.0"), ("ios-v0.2.0-rc.1", "0.2.0-rc.1")] {
+            let name = "rcY-v\(version)-ios-arm64-unsigned.ipa"
+            var fixture = release(tag)
+            fixture["assets"] = [
+                ["name": name, "size": 3, "digest": "sha256:\(hash)"],
+                ["name": "SHA256SUMS", "size": 100]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: [fixture, release("v0.3.0", asset: name)])
+            let selected = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.1",
+                                                                          channel: .prerelease).get())
+            let base = "https://github.com/YChen0317/rcY/releases/download/\(tag)/"
+            XCTAssertEqual(selected.packageURL.absoluteString, base + name)
+            XCTAssertEqual(selected.checksumsURL?.absoluteString, base + "SHA256SUMS")
+            XCTAssertEqual(selected.checksum(in: "\(hash)  \(name)\n"), hash)
+            XCTAssertNil(selected.checksum(in: "\(hash)  remote-control-ios-unsigned.ipa\n"))
+        }
+    }
+
     func testRequiresExactIPANameSizeAndMatchingDigest() async throws {
         let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         var fixture = release("ios-v1.0")
-        fixture["assets"] = [["name": AppReleaseInfo.packageName, "size": 3, "digest": "sha256:\(hash)"]]
+        fixture["assets"] = [["name": AppReleaseInfo.legacyPackageName, "size": 3, "digest": "sha256:\(hash)"]]
         let data = try JSONSerialization.data(withJSONObject: [fixture])
         let candidate = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.1").get())
         let entry = "\(hash)  remote-control-ios-unsigned.ipa"
@@ -144,10 +164,11 @@ final class ParityLogicTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let stage = dir.appendingPathComponent("download")
-        let cache = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "a", count: 64))
-        let preview = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "b", count: 64))
+        let name = "rcY-v0.2.0-ios-arm64-unsigned.ipa"
+        let cache = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "a", count: 64), packageName: name)
+        let preview = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "b", count: 64), packageName: name)
         XCTAssertNotEqual(cache, preview)
-        XCTAssertEqual(preview.lastPathComponent, AppReleaseInfo.packageName)
+        XCTAssertEqual(preview.lastPathComponent, name)
         try Data("preview".utf8).write(to: preview)
         try Data("old".utf8).write(to: cache)
         XCTAssertThrowsError(try UpdateChecker.publish(stage, to: cache))

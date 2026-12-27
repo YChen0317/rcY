@@ -68,10 +68,10 @@ enum UpdateChecker {
 
     // The share sheet can retain its URL across channel changes. A late worker
     // must never replace the contents of another release's verified URL.
-    static func cachedPackage(in cache: URL, hash: String) throws -> URL {
+    static func cachedPackage(in cache: URL, hash: String, packageName: String) throws -> URL {
         let folder = cache.appendingPathComponent(hash, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder.appendingPathComponent(AppReleaseInfo.packageName)
+        return folder.appendingPathComponent(packageName)
     }
 
     // Rename within one directory so a failed replacement leaves the previous IPA intact.
@@ -87,7 +87,7 @@ enum UpdateChecker {
             let files = FileManager.default
             let cache = try files.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                 .appendingPathComponent("rcY-updates", isDirectory: true)
-            let ipa = try cachedPackage(in: cache, hash: hash)
+            let ipa = try cachedPackage(in: cache, hash: hash, packageName: release.packageName)
             if files.fileExists(atPath: ipa.path), try verify(ipa, size: release.size, hash: hash) {
                 return .ready(release, ipa)
             }
