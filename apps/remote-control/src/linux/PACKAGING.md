@@ -48,4 +48,4 @@ The Vulkan loader alone does not provide a device. The desktop package recommend
 
 ## Updater
 
-The Linux updater stays disabled. Local SHA-256 checksums detect corruption but do not establish update authenticity or bind an update to an OS, architecture or package flavor. The package metadata is not `latest-linux.json` and must not be served as an updater manifest. Do not enable self-updates until signed metadata binds the intended Linux artifact fields, the installer rejects mismatches, and installation, rollback, and service behavior have been verified. Debian packages should be upgraded by their package manager.
+Software Update selects the matching desktop `.deb` from rcY Releases by version, architecture and standard or legacy flavor. It checks the GitHub asset size and digest, `SHA256SUMS` and the Debian package fields, then opens the system installer when idle. Both digests rely on the GitHub release source. The package manager owns installation and authorization. In-place executable replacement remains disabled. Package metadata is not a signed updater manifest.

@@ -15,7 +15,8 @@
 - [ ] Windows x64 的 `remote-control.exe` 未签 Authenticode。验证启动、`--version`、普通模式、安装服务、重启和卸载。macOS ARM64 的 `remote-control-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict "Remote Control.app"`，核对首次授权、重新启动及权限被撤回的提示。
 - [ ] 检查 macOS 的 `Contents/Info.plist`。核对 `CFBundleShortVersionString`、`RCYFullVersion` 与命令行均为 `0.1.2`，内部构建号 `CFBundleVersion` 为 `2.1.2`。
 - [ ] 用 Android SDK 的 `apksigner verify --print-certs remote-control.apk` 对照工作流固定的 SHA-256 指纹。用 `aapt dump badging remote-control.apk` 核对包名 `com.rc.android`、版本、版本码和 ARM64。将 APK 大小、哈希、版本码与 `latest.json` 逐一比对。演练时下载链接指向将来的标签，尚不可用。
-- [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，桌面用户手动升级。
+- [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，命令行和远程更新保持禁用。
+- [ ] 在旧版「软件更新」中检查 Stable 和 Pre-release 的版本顺序、系统和架构、说明与稍后提醒。切回 Stable 不降级。核对 GitHub 资产摘要与 `SHA256SUMS`，验证损坏包被拒绝且可重试。开启自动更新，在会话和传输结束后验证授权、安装和重启。iOS 验证导出、重签和侧载。
 
 ## 3. 必测故障和兼容性
 

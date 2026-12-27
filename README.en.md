@@ -104,7 +104,7 @@ remote-control shot laptop
 | `kvm` / `rcy-config` | Configure KVM, allowed networks and session settings. Press `F12` to return locally |
 | `wsl-ssh-config` / `wsl-proxy` / `wsl-tunnel` | Generate settings and reach WSL on a Windows host through OpenSSH or a local port |
 | `sync <device> <folder>` | Push changes one way. `--watch` monitors changes and `--verify` recomputes hashes before sending differences |
-| `update` | Desktop self-update is disabled in rcY. Download builds manually |
+| `update` | CLI updates require the Windows update signing key. Use Settings → Software Update for local updates |
 
 </details>
 
@@ -140,9 +140,10 @@ Describe the devices involved, the action, the expected result and any behavior 
 
 ## Updating and license
 
-- Get desktop builds from [rcY Releases](https://github.com/YChen0317/rcY/releases). Windows builds have no Authenticode signature. macOS bundles use ad hoc signing and are not notarized. Desktop self-update is disabled until rcY ships signed updates.
-- Verify the download against `SHA256SUMS`. Before switching builds, stop sync, exit the app and stop any related background services. Keep the old build and a matching configuration backup. To roll back, restore both and recover overwritten files separately. See [Upgrade and rollback (Chinese)](docs/RCY_MOD_GUIDE.md#升級與回退).
-- The Android release uses `com.rc.android`. In-app updates check stable releases and require the same certificate and a higher version code. The version code for `0.1.2` is `100500299`, higher than `100500199` for `0.1.1` and `100400002` for `1.4.0-rc.2`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
+- Open **Settings → Software Update** to check [rcY Releases](https://github.com/YChen0317/rcY/releases) and read release notes. Stable (default) offers final versions. Pre-release includes both channels. Switching back never downgrades rcY. Checks run at launch, on channel changes and on request. Update now or set a reminder.
+- Automatic updates are off by default. When enabled, rcY downloads and verifies a compatible package, then waits for sessions and transfers to finish. Approve installation when prompted. Linux uses the system package installer. On iOS, export the IPA, sign it and sideload it. Windows builds have no Authenticode signature. macOS bundles use ad hoc signing and are not notarized.
+- For manual installs, verify the download against `SHA256SUMS`. Before switching builds, stop sync, exit the app and stop any related background services. Keep the old build and a matching configuration backup. To roll back, restore both and recover overwritten files separately. See [Upgrade and rollback (Chinese)](docs/RCY_MOD_GUIDE.md#升級與回退).
+- The Android release uses `com.rc.android`. In-app updates require the same certificate and a higher version code. The version code for `0.1.2` is `100500299`, higher than `100500199` for `0.1.1` and `100400002` for `1.4.0-rc.2`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
 - EasyTier is an optional external plugin. Windows and Android still use the [upstream plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) and its CNB mirror. These sources distribute only the plugin.
 - rcY is a fork of [Remote Control](https://github.com/Peteroooooooo/remote-control) under [AGPL-3.0](LICENSE). Find the corresponding source under [rcY tags](https://github.com/YChen0317/rcY/tags).
 - Report vulnerabilities privately following the [security policy](SECURITY.md).

@@ -102,7 +102,7 @@ remote-control shot laptop
 | `kvm` / `rcy-config` | 配置 KVM、网络白名单及场景开关。`F12` 返回本机 |
 | `wsl-ssh-config` / `wsl-proxy` / `wsl-tunnel` | 生成配置，通过 OpenSSH 或本机端口连接 Windows 上的 WSL |
 | `sync <设备> <目录>` | 单向同步。`--watch` 持续监听，`--verify` 重新计算内容摘要并推送差异 |
-| `update` | rcY 桌面自更新已停用，请从本仓库手动下载 |
+| `update` | 命令行更新需要 Windows 更新签名公钥。本机更新请用「设置 → 软件更新」 |
 
 </details>
 
@@ -120,9 +120,10 @@ Codex 按 [AGENTS.md](AGENTS.md) 协作。用其他助手时可以附上这份�
 
 ## 更新与许可
 
-- 桌面版请从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 手动下载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。rcY 尚未启用桌面自更新。
-- 从相应版本的 `SHA256SUMS` 核对文件摘要。换版前先停止同步、退出程序并停止相关后台服务，保留原安装包及对应配置备份。回退时恢复匹配的程序和配置，另行还原已被覆盖的文件。详见[升级与回退](docs/RCY_MOD_GUIDE.md#升級與回退)。
-- Android 发布包为 `com.rc.android`。应用内更新检查稳定版，要求同签名且版本码更高。`0.1.2` 的版本码为 `100500299`，高于 `0.1.1` 的 `100500199` 和 `1.4.0-rc.2` 的 `100400002`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
+- 在「设置 → 软件更新」查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 的适用版本和更新说明。默认 Stable 只接收正式版，Pre-release 同时接收正式版和预发布版，切回 Stable 不降级。启动和切换通道时自动检查，也可以手动检查、立即更新或稍后提醒。
+- 自动更新默认关闭。开启后，下载并校验匹配的安装包，等会话和文件传输结束再安装。按系统提示授权，Linux 通过系统软件安装器更新，iOS 需导出 IPA 重新签名侧载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。
+- 手动下载时，从相应版本的 `SHA256SUMS` 核对文件摘要。换版前先停止同步、退出程序并停止相关后台服务，保留原安装包及对应配置备份。回退时恢复匹配的程序和配置，另行还原已被覆盖的文件。详见[升级与回退](docs/RCY_MOD_GUIDE.md#升級與回退)。
+- Android 发布包为 `com.rc.android`。应用内更新要求同签名且版本码更高。`0.1.2` 的版本码为 `100500299`，高于 `0.1.1` 的 `100500199` 和 `1.4.0-rc.2` 的 `100400002`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
 - EasyTier 是可选的外部插件。Windows 和 Android 继续使用[上游插件仓库](https://github.com/Peteroooooooo/rc-easytier-plugin)及其 CNB 镜像。这两个来源仅用于插件。
 - rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。对应源码见 [rcY 版本标签](https://github.com/YChen0317/rcY/tags)。
 - 发现安全漏洞请按[安全政策](SECURITY.md)私下报告。
