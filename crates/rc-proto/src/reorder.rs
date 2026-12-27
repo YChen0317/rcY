@@ -220,6 +220,13 @@ impl Reorder {
         // issued during a spike that has since cleared, still allow the
         // sender's short-path window before giving up.
         let current = self.rtt.mul_f64(1.5) + RESEND_SLACK;
+        // An isolated partial tail gives no evidence that the path is
+        // moving. The smoothed RTT can predate a radio pause. Keep its
+        // shards for the sender's short-path repair window, measured
+        // once from the request. Any successor restores the ordinary
+        // gap deadline; completed frames never queue behind this grace.
+        let isolated = self.newest == Some(f) && self.next() == Some(f) && self.pending.is_empty();
+        let budget = if isolated { budget.max(FRAME_DEADLINE) } else { budget };
         base.max(sent + budget.min(current.max(FRAME_DEADLINE)))
     }
 
@@ -521,6 +528,33 @@ mod tests {
         assert_eq!(r.next_deadline(expire), None);
         assert!(r.resends(expire).is_empty());
         assert_eq!(r.lost, 1);
+    }
+
+    #[test]
+    fn issue18_only_an_isolated_requested_tail_can_use_the_full_return_window() {
+        let t = Instant::now();
+        let ask = t + TAIL_WAIT;
+        let waiting = || {
+            let mut r = playing(t);
+            r.on_shard(1, 1, t);
+            assert_eq!(r.resends(ask), [1]);
+            r
+        };
+        let mut r = waiting();
+        let end = ask + FRAME_DEADLINE;
+        assert_eq!(r.next_deadline(ask), Some(end + Duration::from_nanos(1)));
+        assert!(r.resends(end).is_empty());
+        assert_eq!(r.tick(end), None);
+        assert_eq!(r.tick(end + Duration::from_nanos(1)), need(2));
+
+        let mut r = waiting();
+        // Once any successor arrives, the original gap deadline applies.
+        let later = ask + Duration::from_millis(35);
+        r.on_shard(1, 2, later);
+        assert!(push(&mut r, 1, 2, false, later).is_empty());
+        let gap_end = ask + r.rtt.mul_f64(1.5) + RESEND_SLACK;
+        assert_eq!(r.next_deadline(later), Some(gap_end + Duration::from_nanos(1)));
+        assert_eq!(r.tick(gap_end + Duration::from_nanos(1)), need(2));
     }
 
     #[test]

@@ -19,6 +19,11 @@ use rc_stream::{
 use tokio::sync::mpsc;
 
 pub const MAX_KEYFRAME_BYTES: u32 = 16 * 1024 * 1024;
+const READ_BATCH: usize = 64;
+// A repair can sit behind an entire burst (97 frames on the #18 LAN,
+// often two shards per frame). Take a bounded snapshot, never re-poll
+// a busy socket until it's empty or wait for another packet.
+const DEADLINE_BATCH: usize = READ_BATCH * 4;
 
 pub async fn read_keyframe_stream(
     recv: &mut iroh::endpoint::RecvStream,
@@ -188,7 +193,8 @@ pub async fn run(
     let mut prev_report_epoch: Option<u64> = None;
     let mut prev_rx_bytes = 0u64;
     let mut prev_report_at: Option<Instant> = None;
-    let mut packets = vec![Bytes::new(); 64];
+    let mut packets = vec![Bytes::new(); DEADLINE_BATCH];
+    let mut acks = Vec::with_capacity(READ_BATCH);
     enum Wake { Data(usize), Deadline, Report }
     loop {
         // Both timers stop while there is nothing to look for or report.
@@ -198,7 +204,7 @@ pub async fn run(
         let wake = if deadline.is_some_and(|d| d <= now) {
             Wake::Deadline
         } else { tokio::select! {
-            n = conn.read_many_datagrams(&mut packets) => match n {
+            n = conn.read_many_datagrams(&mut packets[..READ_BATCH]) => match n {
                 Ok(n) => Wake::Data(n),
                 Err(_) => return,
             },
@@ -268,24 +274,26 @@ pub async fn run(
                 Err(_) => return,
             },
         };
-        for packet in &mut packets[..count] {
-            let d = std::mem::take(packet);
-            if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                audio(d);
-                continue;
+        for batch in packets[..count].chunks_mut(READ_BATCH) {
+            for packet in batch {
+                let d = std::mem::take(packet);
+                if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
+                    audio(d);
+                    continue;
+                }
+                if !wire::is_shard(&d) || drop_shard() { continue; }
+                let now = Instant::now();
+                let ack = |a: Ack| acks.push(Bytes::copy_from_slice(&a.encode()));
+                rx.push(&d, now, &mut delivered, ack, &mut sample);
+                if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
+                    flush_acks(&conn, &mut acks);
+                    return;
+                }
+                if let Some((after, still)) = rx.ro.recovered.take() {
+                    sample(Sample::Recovered(after, still));
+                }
             }
-            if !wire::is_shard(&d) || drop_shard() { continue; }
-            let now = Instant::now();
-            let ack = |a: Ack| {
-                let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
-            };
-            rx.push(&d, now, &mut delivered, ack, &mut sample);
-            if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
-                return;
-            }
-            if let Some((after, still)) = rx.ro.recovered.take() {
-                sample(Sample::Recovered(after, still));
-            }
+            flush_acks(&conn, &mut acks);
         }
         match wake {
             Wake::Data(_) => {}
@@ -331,6 +339,19 @@ pub async fn run(
                 prev_lost = rx.ro.lost;
                 prev_resends = (rx.ro.resend_asked, rx.ro.resend_saved);
             }
+        }
+    }
+}
+
+// Only group ACKs for packets already present in this read. One driver wake
+// suffices, but every frame still carries its own RTT sample and repair bits.
+fn flush_acks(conn: &Connection, acks: &mut Vec<Bytes>) {
+    match acks.len() {
+        0 => {}
+        1 => { let _ = conn.send_datagram(acks.pop().unwrap()); }
+        _ => {
+            let _ = conn.send_many_datagrams(acks);
+            acks.clear();
         }
     }
 }
@@ -454,6 +475,41 @@ mod tests {
         assert_eq!((rx.ro.lost, rx.ro.resend_saved), (0, 1));
         assert_eq!(rt.block_on(ready_batch(std::future::pending::<Result<usize, ()>>())), Ok(0));
         assert_eq!(rt.block_on(ready_batch(std::future::ready(Err("closed")))), Err("closed"));
+    }
+
+    #[test]
+    fn issue18_a_partial_tail_survives_the_measured_radio_pause() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut rx = Pictures::new();
+        start_epoch(&mut rx, t);
+        rx.ro.rtt = Duration::from_millis(30);
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 4700 };
+        let hdr = h.to_bytes();
+        let body = vec![1; 11_729 - hdr.len()];
+        let mut enc = FrameEncoder::new();
+        let encoded = enc.encode_frame_parts_with_layout(11, 0, &hdr, &body, ShardLayout::new(11_729, 1341));
+        let mut packets = encoded.iter();
+        let mut out = Vec::new();
+        assert_eq!(packets.len(), 9);
+        for packet in packets.by_ref().take(8) {
+            rx.push(packet, t, &mut out, |_| panic!("partial ACK"), &mut |_| {});
+        }
+        assert_eq!(rx.ro.resends(ms(50)), [11]);
+        assert_eq!(rx.asm.wanted(11).unwrap(), [8]);
+        // In the LAN trace, 276.5 ms separated the first shard from the rest.
+        // No newer frame arrived during that interval. Thirty more
+        // complete deltas followed immediately, all depending on it.
+        rx.expire(ms(250));
+        assert_eq!(rx.ro.tick(ms(250)), None);
+        let last = wire::resent_shard(packets.next().unwrap());
+        rx.push(&last, ms(277), &mut out, |ack| assert!(ack.resent), &mut |_| {});
+        for frame in 12..=41 {
+            let next = enc.encode_frame_parts_with_layout(frame, 0, &hdr, &[1], ShardLayout::new(hdr.len() + 1, 1341));
+            rx.push(&next[0], ms(278), &mut out, |_| {}, &mut |_| {});
+        }
+        assert!(out.iter().map(|d| d.frame).eq(11..=41));
+        assert_eq!((rx.ro.lost, rx.ro.resend_saved), (0, 1));
     }
 
     #[test]
