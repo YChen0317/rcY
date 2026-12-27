@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 enum UpdateChecker {
@@ -65,6 +66,19 @@ enum UpdateChecker {
         return sha.finalize().map { String(format: "%02x", $0) }.joined() == hash
     }
 
+    // The share sheet can retain its URL across channel changes. A late worker
+    // must never replace the contents of another release's verified URL.
+    static func cachedPackage(in cache: URL, hash: String) throws -> URL {
+        let folder = cache.appendingPathComponent(hash, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent(AppReleaseInfo.packageName)
+    }
+
+    // Rename within one directory so a failed replacement leaves the previous IPA intact.
+    static func publish(_ file: URL, to ipa: URL) throws {
+        guard rename(file.path, ipa.path) == 0 else { throw UpdateFailure.download }
+    }
+
     // Only export a verified copy from the app's private cache. Apple's sideloading flow
     // requires the user to sign this unsigned IPA before installation.
     static func download(_ release: AppReleaseInfo) async -> AppUpdatePhase {
@@ -73,8 +87,7 @@ enum UpdateChecker {
             let files = FileManager.default
             let cache = try files.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                 .appendingPathComponent("rcY-updates", isDirectory: true)
-            try files.createDirectory(at: cache, withIntermediateDirectories: true)
-            let ipa = cache.appendingPathComponent(AppReleaseInfo.packageName)
+            let ipa = try cachedPackage(in: cache, hash: hash)
             if files.fileExists(atPath: ipa.path), try verify(ipa, size: release.size, hash: hash) {
                 return .ready(release, ipa)
             }
@@ -82,13 +95,14 @@ enum UpdateChecker {
             let (file, response) = try await URLSession.shared.download(for: request)
             defer { try? files.removeItem(at: file) }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateFailure.download }
-            guard try verify(file, size: release.size, hash: hash) else { throw UpdateFailure.verification }
+            // URLSession can stage the download on a different volume. Verify the
+            // actual bytes in the destination directory before the atomic rename.
+            let stage = ipa.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            try files.moveItem(at: file, to: stage)
+            defer { try? files.removeItem(at: stage) }
+            guard try verify(stage, size: release.size, hash: hash) else { throw UpdateFailure.verification }
             try Task.checkCancellation()
-            if files.fileExists(atPath: ipa.path) {
-                _ = try files.replaceItemAt(ipa, withItemAt: file)
-            } else {
-                try files.moveItem(at: file, to: ipa)
-            }
+            try publish(stage, to: ipa)
             return .ready(release, ipa)
         } catch {
             return .failed(error as? UpdateFailure ?? .download, release)

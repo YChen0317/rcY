@@ -139,6 +139,26 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertEqual(missingHash, .failed(.verification, candidate))
     }
 
+    func testPublishingASecondIPAPreservesExistingCacheUntilSuccess() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stage = dir.appendingPathComponent("download")
+        let cache = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "a", count: 64))
+        let preview = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "b", count: 64))
+        XCTAssertNotEqual(cache, preview)
+        XCTAssertEqual(preview.lastPathComponent, AppReleaseInfo.packageName)
+        try Data("preview".utf8).write(to: preview)
+        try Data("old".utf8).write(to: cache)
+        XCTAssertThrowsError(try UpdateChecker.publish(stage, to: cache))
+        XCTAssertEqual(try Data(contentsOf: cache), Data("old".utf8))
+        try Data("new".utf8).write(to: stage)
+        try UpdateChecker.publish(stage, to: cache)
+        XCTAssertEqual(try Data(contentsOf: cache), Data("new".utf8))
+        XCTAssertEqual(try Data(contentsOf: preview), Data("preview".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+    }
+
     @MainActor
     func testPersistentChannelsAutoDownloadRetryAndPerVersionReminder() async throws {
         let suite = UUID().uuidString
