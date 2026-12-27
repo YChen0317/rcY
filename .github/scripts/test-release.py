@@ -320,6 +320,33 @@ ditto() {
                 self.assertEqual(plist["CFBundleExecutable"], "remote-control")
                 self.assertEqual(archive.read(root + "MacOS/remote-control"), b"fixture")
 
+    @unittest.skipUnless(
+        sys.platform == "linux" and all(shutil.which(t) for t in ("cc", "readelf", "dpkg", "dpkg-deb")),
+        "requires a native Debian build environment",
+    )
+    def test_linux_update_package_with_private_build_umask(self):
+        arch = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
+        if arch not in ("amd64", "arm64"):
+            self.skipTest("unsupported Linux architecture")
+        binary = self.root / "remote-control"
+        # Exercise the real packager without a full Rust build.
+        source = r'''#include <stdio.h>
+        #include <string.h>
+        int main(int argc, char **argv) {
+            if (argc != 2) return 1;
+            puts(!strcmp(argv[1], "--version") ? "remote-control 1.4.0-rc.1" : "  lobby  UI\n  view  Desktop");
+        }'''
+        subprocess.run(["cc", "-x", "c", "-", "-s", "-o", binary], text=True, input=source, check=True)
+        subprocess.run(["bash", HERE / "package-linux.sh", binary, "desktop", arch, self.version, self.dist,
+                        "--suffix", "-legacy"], check=True, umask=0o077)
+        deb = self.dist / f"remote-control-desktop_{self.version}_{arch}-legacy.deb"
+        self.assertEqual(subprocess.check_output(["dpkg-deb", "-f", deb, "Version"], text=True).strip(),
+                         "1.4.0~rc.1")
+        root = self.root / "unpacked"
+        subprocess.run(["dpkg-deb", "-x", deb, root], check=True)
+        self.assertEqual((root / "usr/bin").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((root / "usr/share/applications/remote-control.desktop").stat().st_mode & 0o777, 0o644)
+
     def test_all_platform_assets(self):
         self.check_bundle(self.make_bundle(f"v{self.version}", 100400001, target="all"))
         suffixes = {"windows-x64.exe", "android-arm64.apk", "macos-arm64.zip", "macos-x64.zip", "ios-arm64-unsigned.ipa"}

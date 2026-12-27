@@ -94,6 +94,10 @@ out=$(realpath -- "$out")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 root="$work/deb"
+# Installed directories and desktop entries must be accessible to all users,
+# even when the builder uses umask 077. Keep the outer temporary tree private.
+build_umask=$(umask)
+umask 022
 mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/$pkg" "$work/$name"
 install -m 0755 "$bin" "$root/usr/bin/remote-control"
 install -m 0755 "$bin" "$work/$name/remote-control"
@@ -126,6 +130,7 @@ DESKTOP
     install -m 0644 "$root/usr/share/applications/remote-control.desktop" "$work/$name/remote-control.desktop"
 fi
 
+umask "$build_umask"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 # Older dpkg versions cannot unpack zstd members.
 dpkg-deb -Zxz --root-owner-group --build "$root" "$out/$name.deb"
