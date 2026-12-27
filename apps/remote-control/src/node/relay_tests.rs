@@ -31,7 +31,7 @@ fn welcome() -> Msg {
 }
 
 #[derive(Clone, Copy)]
-enum Reply { Accept, Refuse, Superseded }
+enum Reply { Accept, Refuse, Superseded, Forgotten, ExpiredLanForgotten, SupersededForgotten }
 
 #[tokio::test]
 async fn established_public_meet_recovers_over_fresh_lan() -> Result<()> {
@@ -46,6 +46,21 @@ async fn rejected_lan_meet_keeps_public_connection() -> Result<()> {
 #[tokio::test]
 async fn superseded_lan_meet_cannot_replace_current_connection() -> Result<()> {
     run("public-lan-superseded", Reply::Superseded).await
+}
+
+#[tokio::test]
+async fn forgotten_on_lan_upgrade_revokes_trust_and_ends_public_talk() -> Result<()> {
+    run("public-lan-forgotten", Reply::Forgotten).await
+}
+
+#[tokio::test]
+async fn expiring_a_lan_hint_does_not_discard_a_current_revocation() -> Result<()> {
+    run("public-lan-expired-forgotten", Reply::ExpiredLanForgotten).await
+}
+
+#[tokio::test]
+async fn superseded_lan_refusal_cannot_revoke_current_trust() -> Result<()> {
+    run("public-lan-stale-forgotten", Reply::SupersededForgotten).await
 }
 
 async fn run(name: &str, reply: Reply) -> Result<()> {
@@ -100,14 +115,14 @@ async fn exercise(sh: &Arc<Shared>, reply: Reply) -> Result<()> {
     });
     let wake = {
         let mut st = sh.st.lock().unwrap();
-        st.store.add(id);
+        st.store.add(id).auto_accept = true;
         let p = st.peers.entry(id).or_insert_with(Peer::new);
         p.running = true;
         p.wake.clone()
     };
     let mut changes = sh.generation.subscribe();
     let owner = sh.clone();
-    let task = tokio::spawn(async move { talk(&owner, id, &mut conn, &wake, 0).await });
+    let mut task = tokio::spawn(async move { talk(&owner, id, &mut conn, &wake, 0).await });
     loop {
         changes.changed().await?;
         let mut st = sh.st.lock().unwrap();
@@ -127,16 +142,32 @@ async fn exercise(sh: &Arc<Shared>, reply: Reply) -> Result<()> {
         let incoming = lan.accept().await.context("LAN listener closed")?.await?;
         let (hi, send) = meet::next_hi(&incoming).await?.context("no LAN hello")?;
         assert!(matches!(hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. }));
+        if matches!(reply, Reply::Superseded | Reply::SupersededForgotten) {
+            sh.st.lock().unwrap().peers.get_mut(&id).unwrap().redial += 1;
+        }
+        if matches!(reply, Reply::ExpiredLanForgotten) {
+            sh.st.lock().unwrap().peers.get_mut(&id).unwrap().lan = None;
+        }
         let response = match reply {
-            Reply::Accept => welcome(),
+            Reply::Accept | Reply::Superseded => welcome(),
             Reply::Refuse => Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN },
-            Reply::Superseded => {
-                sh.st.lock().unwrap().peers.get_mut(&id).unwrap().redial += 1;
-                welcome()
-            }
+            Reply::Forgotten | Reply::ExpiredLanForgotten | Reply::SupersededForgotten =>
+                Msg::MeetRefuse { reason: meet::REFUSE_FORGOTTEN },
         };
         changes.borrow_and_update();
         meet::answer(send, &response).await?;
+        if matches!(reply, Reply::Forgotten | Reply::ExpiredLanForgotten) {
+            // The peer clears its deletion marker after this one reply.
+            incoming.closed().await;
+            {
+                let st = sh.st.lock().unwrap();
+                assert!(st.store.get(&id).is_none());
+                assert!(st.peers[&id].conn.is_none());
+                assert_eq!(st.peers[&id].status, Status::Refused(meet::REFUSE_FORGOTTEN));
+            }
+            assert!((&mut task).await?, "peer_loop must retire the public Meet as refused");
+            return Ok(());
+        }
         if !matches!(reply, Reply::Accept) {
             // Wait for the candidate to be discarded; a late welcome cannot
             // close the original authenticated connection or publish a route.
@@ -144,6 +175,7 @@ async fn exercise(sh: &Arc<Shared>, reply: Reply) -> Result<()> {
             let (hi, _) = {
                 let st = sh.st.lock().unwrap();
                 let p = &st.peers[&id];
+                assert!(st.store.get(&id).is_some_and(|d| d.auto_accept));
                 assert_eq!(p.conn.as_ref().unwrap().stable_id(), public.stable_id());
                 assert_eq!(p.status, Status::Unreachable);
                 sh.hello(&st, &id)

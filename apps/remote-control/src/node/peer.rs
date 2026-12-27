@@ -617,6 +617,12 @@ enum MeetUpgrade {
     Relay(Vec<RelayUrl>),
 }
 
+enum UpgradeOutcome {
+    Unchanged,
+    Adopted(Connection),
+    Forgotten,
+}
+
 /// Discovery wakes a client even when its public Meet is already established.
 /// A hello on that connection can't recover a listener with new QUIC state.
 fn lan_upgrade_target(st: &St, id: &EndpointId) -> Option<SocketAddr> {
@@ -673,14 +679,15 @@ fn next_meet_upgrade(
 
 /// Keep the current Meet usable until an authenticated candidate on the requested
 /// path has answered an ordinary hello, with the original peer generation still current.
-async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, route: &MeetUpgrade) -> Result<Option<Connection>> {
+async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, route: &MeetUpgrade) -> Result<UpgradeOutcome> {
     let id = old.remote_id();
-    let current = |st: &St| sh.wanted(st, &id) && !sh.leaving.load(std::sync::atomic::Ordering::SeqCst) && st.peers.get(&id).is_some_and(|p|
-        p.redial == redial && p.conn.as_ref().is_some_and(|c| c.stable_id() == old.stable_id())
-        && match route {
-            MeetUpgrade::Lan(addr) => lan_upgrade_target(st, &id) == Some(*addr),
-            MeetUpgrade::Relay(relays) => their_relay(p, st.store.get(&id)).as_ref() == Some(relays),
-        });
+    let current = |st: &St| sh.wanted(st, &id) && !sh.leaving.load(std::sync::atomic::Ordering::SeqCst)
+        && st.peers.get(&id).is_some_and(|p| p.redial == redial
+            && p.conn.as_ref().is_some_and(|c| c.stable_id() == old.stable_id()));
+    let route_current = |st: &St| match route {
+        MeetUpgrade::Lan(addr) => lan_upgrade_target(st, &id) == Some(*addr),
+        MeetUpgrade::Relay(relays) => st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id))).as_ref() == Some(relays),
+    };
     let target = match route {
         MeetUpgrade::Lan(addr) => net::dial_addr(id, &[*addr], &[]),
         MeetUpgrade::Relay(relays) => {
@@ -689,16 +696,32 @@ async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, ro
         }
     };
     let candidate = tokio::time::timeout(CONNECT_WAIT, sh.ep().connect(target, meet::ALPN)).await.context("Meet upgrade timed out")??;
-    let hi = {
+    let (hi, listed) = {
         let st = sh.st.lock().unwrap();
-        if !current(&st) { return Ok(None); }
+        if candidate.remote_id() != id || !current(&st) || !route_current(&st) { return Ok(UpgradeOutcome::Unchanged); }
         let (hi, _) = sh.hello(&st, &id);
-        if !matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. }) { return Ok(None); }
-        hi
+        if !matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE | meet::EVENT_FILES_PENDING, .. }) {
+            return Ok(UpgradeOutcome::Unchanged);
+        }
+        (hi, st.store.get(&id).is_some_and(|d| !d.tell))
     };
-    let Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } =
-        meet::ask(&candidate, &hi).await.context("Meet upgrade hello")? else { bail!("Meet upgrade hello was not accepted"); };
+    let reply = meet::ask(&candidate, &hi).await.context("Meet upgrade hello")?;
     let mut st = sh.st.lock().unwrap();
+    if !current(&st) || st.pending_enrolls.get(&id).is_some() || st.peers[&id].token.is_some() {
+        return Ok(UpgradeOutcome::Unchanged);
+    }
+    // The authenticated peer clears its tombstone after answering. Revocation
+    // applies to this pairing even if discovery expired during the hello.
+    if matches!(&reply, Msg::MeetRefuse { reason: meet::REFUSE_FORGOTTEN }) && listed
+        && st.store.get(&id).is_some_and(|d| !d.tell)
+    {
+        sh.refused(&mut st, &id, meet::REFUSE_FORGOTTEN, meet::EVENT_NONE);
+        drop(st);
+        sh.changed();
+        return Ok(UpgradeOutcome::Forgotten);
+    }
+    let Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } = reply
+        else { bail!("Meet upgrade hello was not accepted"); };
     // iroh can send the Initial on the old route too. Conversely, selecting the
     // new IP for this peer can leave the old public connection with no selection.
     let old_kind = net::selected_path_kind_rtt(old).0;
@@ -709,14 +732,14 @@ async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, ro
             && candidate.paths().iter().any(|p| p.is_selected()
                 && matches!(p.remote_addr(), iroh::TransportAddr::Relay(url) if relays.iter().any(|r| rc_net::select::same_relay(r, url)))),
     };
-    if !current(&st) || st.pending_enrolls.get(&id).is_some() || st.peers[&id].token.is_some()
-        || candidate.close_reason().is_some() || net::has_direct_path(old) || !reached
-    { return Ok(None); }
+    if !route_current(&st) || candidate.close_reason().is_some() || net::has_direct_path(old) || !reached {
+        return Ok(UpgradeOutcome::Unchanged);
+    }
     let regular = matches!(event, meet::EVENT_NONE | meet::EVENT_FILES_PENDING) && st.store.get(&id).is_some_and(|d| !d.tell);
     sh.welcomed(&mut st, &id, &candidate, name, home, meet::EVENT_NONE, event, platform, form, version);
     // consider_meet rechecks both paths. Never retire a connection it kept.
     if !st.peers.get(&id).and_then(|p| p.conn.as_ref()).is_some_and(|c| c.stable_id() == candidate.stable_id()) {
-        return Ok(None);
+        return Ok(UpgradeOutcome::Unchanged);
     }
     if regular { sh.receive_meet_wan(&mut st, &candidate, direct_wan_candidates); }
     drop(st);
@@ -725,7 +748,7 @@ async fn upgrade_public_meet(sh: &Arc<Shared>, old: &Connection, redial: u64, ro
     sh.track(&candidate);
     old.close(0u32.into(), b"Meet upgraded");
     sh.changed();
-    Ok(Some(candidate))
+    Ok(UpgradeOutcome::Adopted(candidate))
 }
 
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
@@ -896,14 +919,15 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                             MeetUpgrade::Relay(_) => attempt.await,
                         };
                         match result {
-                            Ok(Some(candidate)) => {
+                            Ok(UpgradeOutcome::Adopted(candidate)) => {
                                 *conn = candidate;
                                 _admin_guard = AbortOnDrop(tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone())));
                                 answered = Some(Instant::now());
                                 warmup = 8;
                                 break;
                             }
-                            Ok(None) => {} // Route or generation changed during the handshake.
+                            Ok(UpgradeOutcome::Forgotten) => return true,
+                            Ok(UpgradeOutcome::Unchanged) => {} // Route or generation changed during the handshake.
                             Err(e) => log!("{}: keeping public meet; upgrade failed: {e:#}", id.fmt_short()),
                         }
                     }
