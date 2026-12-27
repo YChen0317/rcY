@@ -178,15 +178,25 @@ pub(super) type PickResult = std::sync::mpsc::Receiver<Result<Vec<PathBuf>>>;
 pub(super) type SavePickResult = std::sync::mpsc::Receiver<Result<Option<PathBuf>>>;
 
 pub(super) fn start_picker(ui: &Ui, folder: bool) -> PickResult {
+    open_picker(ui, if folder { Pick::Folder } else { Pick::Files })
+}
+
+pub(super) fn start_image_picker(ui: &Ui) -> PickResult {
+    open_picker(ui, Pick::Image)
+}
+
+enum Pick { Files, Folder, Image }
+
+fn open_picker(ui: &Ui, kind: Pick) -> PickResult {
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ui.ctx().clone();
     #[cfg(windows)]
     let owner = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() }.0 as isize;
     std::thread::spawn(move || {
         #[cfg(windows)]
-        let result = pick(folder, owner);
+        let result = pick(kind, owner);
         #[cfg(not(windows))]
-        let result = pick(folder);
+        let result = pick(kind);
         let _ = tx.send(result);
         ctx.request_repaint();
     });
@@ -217,8 +227,9 @@ pub(super) fn start_save_text(ui: &Ui, default_name: &str, content: String) -> S
 }
 
 #[cfg(windows)]
-fn pick(folder: bool, owner: isize) -> Result<Vec<PathBuf>> {
+fn pick(kind: Pick, owner: isize) -> Result<Vec<PathBuf>> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{core::w, Win32::UI::Shell::Common::COMDLG_FILTERSPEC};
     use windows::Win32::{
         Foundation::{ERROR_CANCELLED, HWND},
         System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -231,7 +242,16 @@ fn pick(folder: bool, owner: isize) -> Result<Vec<PathBuf>> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let result = (|| -> Result<_> {
             let picker: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            let flags = if folder { FOS_PICKFOLDERS } else { FOS_ALLOWMULTISELECT };
+            let flags = match kind {
+                Pick::Folder => FOS_PICKFOLDERS,
+                Pick::Files => FOS_ALLOWMULTISELECT,
+                Pick::Image => {
+                    picker.SetFileTypes(&[COMDLG_FILTERSPEC {
+                        pszName: w!("JPEG, PNG, WebP"), pszSpec: w!("*.jpg;*.jpeg;*.png;*.webp"),
+                    }])?;
+                    Default::default()
+                }
+            };
             picker.SetOptions(picker.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | flags)?;
             if let Err(e) = picker.Show((owner != 0).then_some(HWND(owner as *mut _))) {
                 if e.code() == ERROR_CANCELLED.to_hresult() {
@@ -254,33 +274,38 @@ fn pick(folder: bool, owner: isize) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn pick(folder: bool) -> Result<Vec<PathBuf>> {
+fn pick(kind: Pick) -> Result<Vec<PathBuf>> {
     let script = r#"
         function run(args) {
             const app = Application.currentApplication();
             app.includeStandardAdditions = true;
             try {
+                if (args[0] === 'image') {
+                    const image = app.chooseFile({ofType: ['public.jpeg', 'public.png', 'org.webmproject.webp']});
+                    return JSON.stringify([image.toString()]);
+                }
                 const files = args[0] === 'folder' ? [app.chooseFolder()] : app.chooseFile({multipleSelectionsAllowed: true});
                 return JSON.stringify(files.map(f => f.toString()));
             } catch(e) { if (e.errorNumber === -128) return "[]"; throw e; }
         }
     "#;
+    let mode = match kind { Pick::Folder => "folder", Pick::Files => "files", Pick::Image => "image" };
     let output = std::process::Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", script, if folder { "folder" } else { "files" }]).output()?;
+        .args(["-l", "JavaScript", "-e", script, mode]).output()?;
     ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn pick(folder: bool) -> Result<Vec<PathBuf>> {
+fn pick(kind: Pick) -> Result<Vec<PathBuf>> {
     let mut picker = std::process::Command::new("zenity");
     picker.arg("--file-selection");
-    if folder {
-        picker.arg("--directory");
-    } else {
+    match kind {
+        Pick::Folder => picker.arg("--directory"),
         // A file name can contain newlines but not a slash.
-        picker.args(["--multiple", "--separator=//"]);
-    }
+        Pick::Files => picker.args(["--multiple", "--separator=//"]),
+        Pick::Image => picker.arg("--file-filter=JPEG, PNG, WebP | *.jpg *.jpeg *.png *.webp *.JPG *.JPEG *.PNG *.WEBP"),
+    };
     let output = picker.output()?;
     if output.status.code() == Some(1) {
         return Ok(Vec::new());

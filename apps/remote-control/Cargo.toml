@@ -19,6 +19,7 @@ desktop = [
     "dep:egui-winit",
     "dep:winit",
     "dep:raw-window-handle",
+    "dep:image",
     "dep:png",
     "dep:rc-audio",
     "dep:rc-stream",
@@ -54,6 +55,7 @@ egui-winit = { version = "0.35", default-features = false, features = [], option
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"], optional = true }
 futures-util = { version = "0.3", optional = true }
 getrandom = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
 # unstable-custom-transports: only for `path_selector` (see `net::Prefer`).
 # unstable-net-report: only for `doctor` network diagnostics (`Endpoint::net_report`).
 iroh = { version = "1.4.1", default-features = false, features = ["tls-ring", "portmapper", "unstable-custom-transports", "unstable-net-report"] }
