@@ -58,7 +58,7 @@ The [build script](scripts/build-core.sh) produces `build/RcCore.xcframework` fo
 | Workflow | Version to verify | Unsigned IPA |
 | --- | --- | --- |
 | [iOS](../../.github/workflows/ios.yml), manual | `MARKETING_VERSION` from [project.yml](project.yml) | `remote-control.ipa` inside the `remote-control-ios-unsigned` artifact |
-| [Release](../../.github/workflows/release.yml), when iOS is selected | Workspace version from [Cargo.toml](../../Cargo.toml) | `remote-control-ios-unsigned.ipa` |
+| [Release](../../.github/workflows/release.yml), when iOS is selected | Full version from the tag, matching [Cargo.toml](../../Cargo.toml) | `rcY-v<version>-ios-arm64-unsigned.ipa` on GitHub Releases |
 
 Both use the workflow run number for `CFBundleVersion`. To check a downloaded archive from the repository root, set `IPA`, `VERSION` and `RUN_NUMBER` to the file path, expected version and run number from the same build.
 

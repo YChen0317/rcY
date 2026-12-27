@@ -67,17 +67,20 @@ jobs:
           import json, os, re, tomllib
           from pathlib import Path
 
-          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          workspace_version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          tag, target = os.environ["TAG"], os.environ["TARGET"]
+          version = tag.partition("v")[2] if tag else workspace_version
+          if version != workspace_version:
+              raise SystemExit(f"Release tag must match workspace version {workspace_version}")
           if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+(?:-rc[.][0-9]+)?", version):
               raise SystemExit("Expected a numeric workspace version or a release candidate")
           if f"## v{version}" not in Path("CHANGELOG.md").read_text().splitlines():
               raise SystemExit(f"Missing CHANGELOG.md entry for v{version}")
 
-          tag, target = os.environ["TAG"], os.environ["TARGET"]
           platforms = ("pc", "android", "macos", "linux", "ios")
           tags = {f"{platform}-v{version}": platform for platform in platforms}
           if tag and tag != f"v{version}" and tag not in tags:
-              raise SystemExit(f"Release tag must match workspace version {version}")
+              raise SystemExit(f"Invalid release tag {tag}")
           if target == "auto":
               target = tags.get(tag, "rcy")
           if target not in (*platforms, "rcy", "all") or (tag in tags and target != tags[tag]):
@@ -355,11 +358,17 @@ jobs:
             "$bin" kvm --help
             "$bin" wsl-ssh-config laptop
           fi
+
+      - name: Archive versioned macOS app
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          app="target/macos-$ARCH/rcY-v$VERSION.app"
+          mv "target/macos-$ARCH/Remote Control.app" "$app"
+          codesign --verify --deep --strict "$app"
           mkdir -p dist
-          ditto -c -k --keepParent \
-            "target/macos-${{ matrix.arch }}/Remote Control.app" \
-            "dist/remote-control-macos-${{ matrix.arch }}.zip"
-          ls -lh "dist/remote-control-macos-${{ matrix.arch }}.zip"
+          ditto -c -k --keepParent "$app" "dist/remote-control-macos-$ARCH.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -605,14 +614,53 @@ jobs:
         with:
           pattern: remote-control-*
           merge-multiple: true
-          path: release-dist
+          path: release-builds
+
+      - name: Stage versioned downloads
+        id: assets
+        env:
+          WINDOWS: ${{ needs.plan.outputs.build_windows }}
+          ANDROID: ${{ needs.plan.outputs.build_android }}
+          MACOS: ${{ needs.plan.outputs.build_macos }}
+          MACOS_INTEL: ${{ contains(needs.plan.outputs.macos_targets, 'x86_64') }}
+          IOS: ${{ needs.plan.outputs.build_ios }}
+          LINUX: ${{ needs.plan.outputs.build_linux }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          mkdir release-dist
+          stage() {
+            local src="release-builds/$1" dst="release-dist/rcY-v$VERSION-$2"
+            if [[ ! -f "$src" || ! -s "$src" ]]; then
+              echo "::error::Missing or empty release asset: $src"
+              exit 1
+            fi
+            mv -- "$src" "$dst"
+            if [[ -n "${3:-}" ]]; then echo "$3=$dst" >> "$GITHUB_OUTPUT"; fi
+          }
+          if [[ "$WINDOWS" == true ]]; then stage remote-control.exe windows-x64.exe exe; fi
+          if [[ "$ANDROID" == true ]]; then stage remote-control.apk android-arm64.apk apk; fi
+          if [[ "$MACOS" == true ]]; then
+            stage remote-control-macos-arm64.zip macos-arm64.zip
+            if [[ "$MACOS_INTEL" == true ]]; then stage remote-control-macos-x86_64.zip macos-x64.zip; fi
+          fi
+          if [[ "$IOS" == true ]]; then stage remote-control-ios-unsigned.ipa ios-arm64-unsigned.ipa; fi
+          if [[ "$LINUX" == true ]]; then
+            for arch in amd64 arm64; do
+              stage "remote-control-headless_${VERSION}_$arch.tar.gz" "linux-$arch-headless.tar.gz"
+              stage "remote-control-desktop_${VERSION}_$arch.deb" "linux-$arch-desktop.deb"
+              stage "remote-control-desktop_${VERSION}_$arch-legacy.deb" "linux-$arch-desktop-legacy.deb"
+            done
+          fi
+          # Any leftover file (including an unsigned APK) is unexpected.
+          rmdir release-builds
 
       - name: Generate GitHub update manifest
         if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
         env:
           TAG: ${{ needs.plan.outputs.manifest_tag }}
-          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
-          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          EXE_PATH: ${{ steps.assets.outputs.exe }}
+          APK_PATH: ${{ steps.assets.outputs.apk }}
           OUT_MANIFEST: release-dist/latest.json
           GITHUB_REPO: ${{ github.repository }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -624,46 +672,32 @@ jobs:
           if [[ -n "${EXE_PATH:-}" || -n "$APK_PATH" ]]; then
             node .github/scripts/publish-release.mjs --manifest
           fi
+          if [[ -n "${EXE_PATH:-}" ]]; then
+            jq -e --arg version "$VERSION" --arg sha "$(sha256sum "$EXE_PATH" | cut -d' ' -f1)" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/${EXE_PATH##*/}" \
+              '.version == $version and .sha256 == $sha and .urls == [$url] and (.sig | length > 0)' "$OUT_MANIFEST"
+          fi
 
       - name: Check release assets and generate checksums
         working-directory: release-dist
         env:
-          WINDOWS: ${{ needs.plan.outputs.build_windows }}
-          ANDROID: ${{ needs.plan.outputs.build_android }}
-          MACOS: ${{ needs.plan.outputs.build_macos }}
-          MACOS_INTEL: ${{ contains(needs.plan.outputs.macos_targets, 'x86_64') }}
-          IOS: ${{ needs.plan.outputs.build_ios }}
-          LINUX: ${{ needs.plan.outputs.build_linux }}
           VERSION: ${{ needs.plan.outputs.version }}
           TAG: ${{ needs.plan.outputs.manifest_tag }}
+          ANDROID: ${{ needs.plan.outputs.build_android }}
+          APK_PATH: ${{ steps.assets.outputs.apk }}
           APK_SHA256: ${{ needs.android.outputs.apk_sha256 }}
           APK_CODE: ${{ needs.android.outputs.apk_code }}
         run: |
-          if [[ "$WINDOWS" == true ]]; then test -s remote-control.exe; fi
           if [[ "$ANDROID" == true ]]; then
-            test -s remote-control.apk
-            test -s latest.json
+            apk=${APK_PATH##*/}
             # Bind the exact signed bytes and installed versionCode to the update manifest.
             [[ "$APK_SHA256" =~ ^[a-f0-9]{64}$ && "$APK_CODE" =~ ^[1-9][0-9]*$ ]]
-            printf '%s  remote-control.apk\n' "$APK_SHA256" | sha256sum --check -
+            printf '%s  %s\n' "$APK_SHA256" "$apk" | sha256sum --check -
             jq -e --arg version "$VERSION" --argjson code "$APK_CODE" --arg sha "$APK_SHA256" \
-              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/remote-control.apk" \
-              --argjson size "$(stat -c %s remote-control.apk)" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$apk" \
+              --argjson size "$(stat -c %s "$apk")" \
               '.android | .version == $version and .code == $code and .sha256 == $sha and
                .size == $size and .urls == [$url] and (.notes | length > 0)' latest.json
-          fi
-          test ! -e remote-control-unsigned.apk
-          if [[ "$MACOS" == true ]]; then
-            test -s remote-control-macos-arm64.zip
-            if [[ "$MACOS_INTEL" == true ]]; then test -s remote-control-macos-x86_64.zip; fi
-          fi
-          if [[ "$IOS" == true ]]; then test -s remote-control-ios-unsigned.ipa; fi
-          if [[ "$LINUX" == true ]]; then
-            for arch in amd64 arm64; do
-              test -s "remote-control-headless_${VERSION}_$arch.tar.gz"
-              test -s "remote-control-desktop_${VERSION}_$arch.deb"
-              test -s "remote-control-desktop_${VERSION}_$arch-legacy.deb"
-            done
           fi
           test ! -e SHA256SUMS
           sha256sum -- * > SHA256SUMS
@@ -677,15 +711,16 @@ jobs:
           import os
           from pathlib import Path
           dist = Path("release-dist")
-          header = "## v" + os.environ["VERSION"] + "\n"
+          version = os.environ["VERSION"]
+          header = f"## v{version}\n"
           notes = Path("CHANGELOG.md").read_text().split(header, 1)[1].split("\n## ", 1)[0].strip()
           if not notes:
               raise SystemExit("Empty release notes")
-          if (dist / "remote-control.exe").is_file():
-              notes += "\n\nWindows 可执行文件未使用 Authenticode 签名。"
-          if (dist / "remote-control-macos-arm64.zip").is_file():
-              notes += "\n\nmacOS 应用使用临时签名，未经 Apple 公证。"
-          if (dist / "remote-control-ios-unsigned.ipa").is_file():
+          if (dist / f"rcY-v{version}-windows-x64.exe").is_file():
+              notes += "\n\nWindows 可执行文件未使用 Authenticode 签名。安装服务或开启自启前，先将核验后的程序复制到固定目录，命名为 `remote-control.exe`。升级时沿用原路径。"
+          if (dist / f"rcY-v{version}-macos-arm64.zip").is_file():
+              notes += "\n\nmacOS 应用使用临时签名，未经 Apple 公证。解压后将应用改名为 `Remote Control.app` 并移入“应用程序”，升级时沿用原路径。"
+          if (dist / f"rcY-v{version}-ios-arm64-unsigned.ipa").is_file():
               notes += "\n\niOS 安装包需要自行签名。"
           Path("release-notes.md").write_text(notes + "\n")
 

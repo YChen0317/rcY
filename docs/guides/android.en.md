@@ -4,7 +4,7 @@
 
 Control a Windows, macOS, or Linux computer from an Android phone or tablet (automatically switches to Mac keymaps and shortcuts when connected to a Mac). The phone is controller-only and cannot be controlled.
 
-- Install: download the latest `remote-control.apk` from [GitHub Releases](https://github.com/YChen0317/rcY/releases). Requires Android 10+ on 64-bit ARM (arm64).
+- On Android 10+ (arm64), download the APK for your version from [GitHub Releases](https://github.com/YChen0317/rcY/releases), for example `rcY-v0.2.0-android-arm64.apk` (`remote-control.apk` for `v0.1.2`). Verify it against the same release’s `SHA256SUMS` before installing.
 - Update: gear icon (top right) → **Check for Updates**. The app only checks when you tap it and never shows prompts on its own. Some systems (e.g. ColorOS) show risk warnings and ask for the lock-screen password during install; that is system behavior.
 - Appearance & Language: gear icon → **Appearance & Language** supports **System / Light / Dark** themes and **System / 中文 / English** UI.
 

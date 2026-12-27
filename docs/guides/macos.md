@@ -66,7 +66,8 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 ## 系统要求
 
 - macOS 13 Ventura 及以上（系统声音采集需要 13+），Apple Silicon 或 Intel
-- 先从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 选择对应架构的压缩包，解压后将 `Remote Control.app` 拖到「应用程序」。当前发布包采用临时签名，未经 Apple 公证。
+- 从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 选择对应架构的压缩包。以 `v0.2.0` 为例，Apple 芯片选 `rcY-v0.2.0-macos-arm64.zip`，Intel 选 `rcY-v0.2.0-macos-x64.zip`。当前发布包采用临时签名，未经 Apple 公证。
+- 用同一版本的 `SHA256SUMS` 核对 ZIP。解压后将 `rcY-v0.2.0.app` 改名为 `Remote Control.app` 并拖到「应用程序」，再按需启用登录时自动启动。登录项会记录这个路径，升级时退出旧版并按原路径和名称替换。
 
 ## 构建与打包
 

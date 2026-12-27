@@ -5,7 +5,7 @@
 Control a Windows, macOS, or Linux computer from an iPhone or iPad (automatically switches to Mac keymaps and shortcuts when connected to a Mac). iOS / iPadOS is controller-only and cannot be controlled.
 
 - **Requirements**: iOS / iPadOS 16.0+ (arm64).
-- **Install** the unsigned IPA from [rcY Releases](https://github.com/YChen0317/rcY/releases) when available, or get the `remote-control-ios-unsigned` artifact from [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml). Sign it with your Apple ID using Sideloadly or AltStore. Enable **Developer Mode** in **Settings → Privacy & Security** and trust the developer certificate. Free Apple IDs require re-signing every seven days.
+- **Install** the unsigned IPA (e.g. `rcY-v0.2.0-ios-arm64-unsigned.ipa`) from [rcY Releases](https://github.com/YChen0317/rcY/releases) when available, or get the `remote-control-ios-unsigned` artifact from [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml). Sign it with your Apple ID using Sideloadly or AltStore. Enable **Developer Mode** in **Settings → Privacy & Security** and trust the developer certificate. Free Apple IDs require re-signing every seven days.
 - **Check for Updates** looks for `ios-v*` releases. Other tags and Actions builds may also contain an IPA. To update, download and sign the new package. See [builds and version numbers](../../apps/rc-ios/README.md#ci-and-ipa-versions).
 
 > [!IMPORTANT]

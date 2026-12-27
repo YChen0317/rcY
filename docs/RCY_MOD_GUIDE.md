@@ -16,9 +16,9 @@
 
 ## 升級與回退
 
-1. 本次發行版為 `0.1.2`。從 [rcY Releases](https://github.com/YChen0317/rcY/releases) 找到相應的安裝包及其 `SHA256SUMS`。Windows 可執行 `Get-FileHash .\remote-control.exe -Algorithm SHA256`，macOS 可執行 `shasum -a 256 remote-control-macos-arm64.zip`，逐一核對摘要。保留前一版安裝包，安排可在主機旁操作的時段，避免遠端操作時中斷唯一的連線。
-2. 先停止監看、關閉接收和隱私屏，確認本機畫面及鍵鼠已復原。離開大廳，停止相關 CLI 和服務，再備份目前使用的設定檔、同步索引和收件目錄。保留 `settings.txt`、`rcy.json`、`rcy-sync.json`、`rcy-sync-index-*.json` 和 `vdisplay-view.txt`。裝置身分及配對資料（`device.key`、`devices.txt`）須妥善保管，切勿公開或複製到其他電腦。
-3. 兩端都換成相同版本的 rcY，請先從托盤退出舊版大廳，再啟動新版。服務模式下若顯示版本落後，點選「更新背景服務」並完成系統授權，無須先解除安裝。更新會中斷現有連線。若路徑有變，請核對執行檔與金鑰路徑。先以測試資料確認配對與收件目錄，再開啟接收並逐項選擇「啟動監聽」。舊工作只有 `enabled: true` 時會暫停。
+1. 從 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下載安裝包及同一版本的 `SHA256SUMS`，先核對摘要。以 `v0.2.0` 為例，Windows 執行 `Get-FileHash .\rcY-v0.2.0-windows-x64.exe -Algorithm SHA256`，macOS 執行 `shasum -a 256 rcY-v0.2.0-macos-arm64.zip`。請換成實際檔名，`v0.1.2` 等已發行版本仍使用原檔名。保留前一版安裝包，安排可在主機旁操作的時段，避免遠端操作時中斷唯一的連線。
+2. 先停止監看、關閉接收和隱私屏，確認本機畫面及鍵鼠已復原。從托盤退出大廳，停止相關 CLI 和服務，再備份目前使用的設定檔、同步索引和收件目錄。保留 `settings.txt`、`rcy.json`、`rcy-sync.json`、`rcy-sync-index-*.json` 和 `vdisplay-view.txt`。裝置身分及配對資料（`device.key`、`devices.txt`）須妥善保管，切勿公開或複製到其他電腦。
+3. 兩端都換成相同版本的 rcY。Windows 服務與 macOS 登入項會記錄啟動路徑。初次安裝時，先將 Windows 程式複製到固定目錄並命名為 `remote-control.exe`，或將解壓後的 `rcY-v0.2.0.app` 改名並移至 `/Applications/Remote Control.app`，再啟動。升級時在原路徑替換，保留自訂檔名。服務模式下若顯示版本落後，點選「更新背景服務」並完成系統授權，無須先解除安裝。更新會中斷現有連線。請核對執行檔與金鑰路徑。先以測試資料確認配對與收件目錄，再開啟接收並逐項選擇「啟動監聽」。舊工作只有 `enabled: true` 時會暫停。
 4. 需要回退時再次停止相關程式及服務，使用舊版安裝包與升級前的對應設定、索引。新版能讀取舊版的網路規則。舊版可能拒絕 `trusted_ssids`、`trusted_gateway_macs`、`resume_on_startup`、`sync_receive_revision`、`wsl_host_revision`、`wsl_target_revision` 等未知欄位。另從備份還原被覆寫的檔案。恢復配對記錄前，先核對其間有沒有已撤銷的裝置，避免恢復舊權限。Android 的簽章與版本限制見[發行與更新來源](#發行與更新來源)。
 
 ## 設定
@@ -293,6 +293,8 @@ remote-control sync laptop ./work/notes --remote-subdir projects/notes --include
 手動執行 [rcY CI](../.github/workflows/rcy-ci.yml) 或 [Release](../.github/workflows/release.yml) 時，可用 `macos_runner` 選擇 `macos-15` 或 `macos-26`。若 GitHub 提示 Apple Silicon 容量不足，可在同一提交選另一個映像重試。ARM64 測試會核對執行器架構。Android Debug 與 Release 都會從實際 APK 驗證 ARM64 原生庫的 ELF 區段是否支援 16 KiB 記憶體頁面。Release 先建置及檢查 APK，再檢查簽章設定。缺少正式憑證時 Android 作業會失敗，不上傳未簽章的 APK。
 
 [Release](../.github/workflows/release.yml) 的 `auto` 在一般版本標籤或留空時選擇 `rcy`，預設產物為 Windows x64 EXE、macOS ARM64 ZIP 和 Android ARM64 APK。另可選 `pc`、`macos`、`android`、`linux`、`ios` 或 `all`。Intel Mac 需選 `macos` 或 `all`。發行標籤必須與工作區 `Cargo.toml` 及 `CHANGELOG.md` 相符。請先閱讀[發行驗收清單](RELEASE_CHECKLIST.md)。
+
+下載檔名保留標籤中的完整版本。以 `android-v0.2.0-rc.1` 為例，下載檔為 `rcY-v0.2.0-rc.1-android-arm64.apk`，`latest.json` 中的下載網址以 `/android-v0.2.0-rc.1/rcY-v0.2.0-rc.1-android-arm64.apk` 結尾。`SHA256SUMS` 與 `latest.json` 維持固定名稱。
 
 手動執行時將 `tag` 留空，會在建置後彙整 `rcy-release-bundle`，核對所選平台產物，產生 `SHA256SUMS` 和說明。若含 Android，還會驗證簽章、版本碼、APK 摘要及 `latest.json`。清單中的網址依預期標籤產生，演練本身不會建立標籤或發布 GitHub Release。
 

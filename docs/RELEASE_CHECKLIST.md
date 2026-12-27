@@ -12,9 +12,11 @@
 ## 2. 验收演练产物
 
 - [ ] 下载 `rcy-release-bundle` 并解压。在 `release-dist` 目录执行 `sha256sum --check --strict SHA256SUMS`，macOS 可用 `shasum -a 256 -c SHA256SUMS`。核对 `release-notes.md` 描述当前版本和签名状态。
-- [ ] Windows x64 的 `remote-control.exe` 未签 Authenticode。验证启动、`--version`、普通模式、安装服务、重启和卸载。macOS ARM64 的 `remote-control-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict "Remote Control.app"`，核对首次授权、重新启动及权限被撤回的提示。
-- [ ] 检查 macOS 的 `Contents/Info.plist`。核对 `CFBundleShortVersionString`、`RCYFullVersion` 与命令行均为 `0.1.2`，内部构建号 `CFBundleVersion` 为 `2.1.2`。
-- [ ] 用 Android SDK 的 `apksigner verify --print-certs remote-control.apk` 对照工作流固定的 SHA-256 指纹。用 `aapt dump badging remote-control.apk` 核对包名 `com.rc.android`、版本、版本码和 ARM64。将 APK 大小、哈希、版本码与 `latest.json` 逐一比对。演练时下载链接指向将来的标签，尚不可用。
+- [ ] 以 `v0.2.0-rc.1` 为例，下载包应以 `rcY-v0.2.0-rc.1-` 开头。将它们与正式版放在同一目录，核对版本、平台、架构和包类型。单平台标签只在下载网址的标签段保留平台前缀。核对 `SHA256SUMS` 中的文件名，以及 `latest.json` 中各条目的摘要和下载网址。
+- [ ] Windows x64 的 `rcY-v0.2.0-rc.1-windows-x64.exe` 未签 Authenticode。复制到固定目录并命名为 `remote-control.exe` 后，验证启动、`--version`、普通模式、安装服务、重启和卸载。原位升级前后用 `.\remote-control.exe service-status` 核对服务路径，另查开机自启路径是否保持不变。
+- [ ] macOS ARM64 的 `rcY-v0.2.0-rc.1-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict rcY-v0.2.0-rc.1.app`。安装到 `/Applications/Remote Control.app`，验证首次授权、重新启动、登录项路径及权限被撤回的提示。
+- [ ] 检查 macOS 的 `Contents/Info.plist`。`CFBundleIdentifier` 为 `com.rc.remote-control`，`CFBundleExecutable` 为 `remote-control`。上述示例中，`CFBundleShortVersionString` 为 `0.2.0`，`RCYFullVersion` 与命令行均为 `0.2.0-rc.1`，`CFBundleVersion` 为 `2.2.0fc1`。
+- [ ] 用 Android SDK 的 `apksigner verify --print-certs rcY-v0.2.0-rc.1-android-arm64.apk` 对照工作流固定的 SHA-256 指纹。用 `aapt dump badging rcY-v0.2.0-rc.1-android-arm64.apk` 核对包名 `com.rc.android`、版本、版本码和 ARM64。将 APK 大小、哈希、版本码与 `latest.json` 逐一比对。演练时下载链接指向将来的标签，尚不可用。
 - [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，桌面用户手动升级。
 
 ## 3. 必测故障和兼容性

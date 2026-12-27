@@ -9,6 +9,8 @@ Remote Control 的私有中转服务，仅转发自有设备的端到端加密�
 
 ---
 
+Linux 用户也可从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 的 `relay-v*` 版本下载 amd64 或 arm64 压缩包，例如 `rc-relay-v0.2.0-linux-amd64.tar.gz`。用同一版本的 `SHA256SUMS` 核对后，解压得到 `rc-relay`。
+
 ## Docker 部署
 
 在安装了 Docker Compose 的 Linux 主机上，从仓库根目录使用[现成的配置文件](deploy/docker-compose.yml)启动中转。动态公网地址参见[家宽部署指南](../../docs/guides/home-relay.md)。
