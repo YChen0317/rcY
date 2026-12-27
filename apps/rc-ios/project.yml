@@ -90,6 +90,8 @@ targets:
     sources:
       - path: RemoteControlTests
       - path: RemoteControl/Logic
+      - path: RemoteControl/Core/UpdateChecker.swift
+      - path: RemoteControl/State/AppUpdater.swift
       - path: RemoteControl/Session/KeyBarTopRowLayout.swift
     settings:
       base:

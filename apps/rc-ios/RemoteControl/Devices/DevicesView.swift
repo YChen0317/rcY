@@ -7,6 +7,7 @@ struct DevicesView: View {
     @ObservedObject private var files = FileTransfers.shared
     @State private var showAdd = false
     @State private var showSettings = false
+    @State private var showUpdate = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var available: [DeviceItem] {
@@ -34,6 +35,9 @@ struct DevicesView: View {
                     }
                     if !offers.isEmpty || !files.received.isEmpty || !files.texts.isEmpty {
                         FileInbox(model: model, offers: offers)
+                    }
+                    if !model.sessionIsAlive && !files.busy {
+                        UpdateNotice(model: model, updater: model.updater) { showUpdate = true }
                     }
                     availableSection
                     if !offline.isEmpty {
@@ -67,6 +71,18 @@ struct DevicesView: View {
             }
             .sheet(isPresented: $showAdd) {
                 AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
+            }
+            .sheet(isPresented: $showUpdate) {
+                NavigationStack {
+                    Form { SoftwareUpdateSection(model: model, updater: model.updater) }
+                        .navigationTitle(model.tr("软件更新", "Software Update"))
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button(model.tr("完成", "Done")) { showUpdate = false }
+                            }
+                        }
+                }.modifier(AppAppearanceModifier())
             }
             .sheet(isPresented: $showSettings) {
                 SettingsSheet(model: model).modifier(AppAppearanceModifier())

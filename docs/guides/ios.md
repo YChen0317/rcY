@@ -6,7 +6,8 @@
 
 - **系统要求**：iOS / iPadOS 16.0 及以上（arm64）。
 - **安装**。先查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 是否提供未签名 IPA，也可从 [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml) 下载 `remote-control-ios-unsigned` 产物。用 Sideloadly 或 AltStore 通过个人 Apple ID 签名安装。在「设置 → 隐私与安全性」开启开发者模式并信任对应证书。免费 Apple ID 每 7 天需重新签名。
-- **更新**。应用内「检查更新」仅查找 `ios-v*` 发布页，其他标签和 Actions 产物需要手动查看。更新时重新下载并签名安装。参见[构建与版本号说明](../../apps/rc-ios/README.md#ci-and-ipa-versions)。
+- **更新**。打开「设置 → 软件更新」查看当前版本和更新说明。启动和切换通道时会检查带 IPA 的 `ios-v*` 或 `v*` 发布版，也可手动检查。Stable 默认只接收正式版，Pre-release 同时接收预发布版和正式版。切回 Stable 保留当前版本，直到有更高版本。「稍后提醒」会将本版本的提醒推迟 24 小时。
+- 点「立即下载」或开启「自动下载更新」。下载完成会核对文件大小和 SHA-256，失败可重试。会话和文件传输结束后点「导出 IPA」，用 Sideloadly 或 AltStore 重新签名安装。参见[构建与版本号说明](../../apps/rc-ios/README.md#ci-and-ipa-versions)。
 
 > [!IMPORTANT]
 > **版本兼容性说明**：遇到大版本迭代时，新旧版本之间**不一定兼容**。更新时请将 **Windows / macOS / Linux 电脑端、Android / iOS 端以及自建中转服务器同时升级到最新版**，避免无法连接或中途断连。
@@ -38,4 +39,3 @@
 
 - 不能作为被控端被其他设备控制。
 - 暂不支持实体手柄或屏幕虚拟手柄。
-- 不支持应用内自动更新。

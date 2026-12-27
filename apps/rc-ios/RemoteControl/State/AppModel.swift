@@ -116,7 +116,7 @@ final class AppModel: ObservableObject {
     @Published var quality = QualityPrefs()
     @Published var feedbackPrefs = FeedbackPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
-    @Published var updatePhase: AppUpdatePhase = .idle
+    let updater: AppUpdater
     /// The user denied Local Network access: LAN discovery and same-network direct paths fail.
     @Published var localNetworkDenied = false
     @Published private(set) var hasLanTargets = false
@@ -195,6 +195,7 @@ final class AppModel: ObservableObject {
 
     @MainActor
     init() {
+        updater = AppUpdater(currentVersion: Self.appVersion)
         networkMonitor = NetworkMonitor()
         modelName = UIDevice.current.model // "iPad" / "iPhone"
         customName = defaults.string(forKey: "device_name") ?? ""
@@ -344,6 +345,7 @@ final class AppModel: ObservableObject {
 
     @MainActor
     func start() {
+        if updater.phase == .idle { updater.check() }
         switch initState {
         case .ready:
             refreshLan()
@@ -496,7 +498,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Dialing, waiting for consent, live or paused: the engine still has the session.
-    private var sessionIsAlive: Bool {
+    var sessionIsAlive: Bool {
         switch phase {
         case .connecting, .waitingConsent, .connected, .paused: return true
         case .idle, .disconnected, .error: return false
@@ -682,17 +684,6 @@ final class AppModel: ObservableObject {
 
     static var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-    }
-
-    @MainActor
-    func checkForUpdates() {
-        guard updatePhase != .checking else { return }
-        updatePhase = .checking
-        let version = Self.appVersion
-        Task { [weak self] in
-            let phase = await UpdateChecker.check(currentVersion: version)
-            self?.updatePhase = phase
-        }
     }
 
     // MARK: - Session

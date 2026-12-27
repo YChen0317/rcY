@@ -52,7 +52,9 @@ final class FileTransfers: ObservableObject {
     @Published private(set) var receiving: [String: (id: String, offer: FileOffer)] = [:]
     @Published var received: [URL] = []
     @Published private(set) var texts: [ReceivedText] = []
-    private var uploads: [String: [PickedFile]] = [:]
+    @Published private var uploads: [String: [PickedFile]] = [:]
+    @Published private var preparingTransfers = 0
+    var busy: Bool { preparingTransfers > 0 || !uploads.isEmpty || !receiving.isEmpty }
     private var albumImport: Task<Void, Never>?
     private let bridge = RcBridge.shared
     private static let downloads = URL.documentsDirectory.appendingPathComponent("RemoteControl", isDirectory: true)
@@ -95,7 +97,9 @@ final class FileTransfers: ObservableObject {
     }
 
     func respond(_ offer: FileOffer, accept: Bool, textOnly: Bool = false, model: AppModel) {
+        preparingTransfers += 1
         Task { @MainActor in
+            defer { preparingTransfers -= 1 }
             if accept && !textOnly { await partialCleanup.value }
             guard pending[offer.peer]?.batch == offer.batch, receiving[offer.peer] == nil else { return }
             let request = ["peer": offer.peer, "batch": offer.batch]
@@ -141,7 +145,9 @@ final class FileTransfers: ObservableObject {
     }
 
     func send(to peer: String, urls: [URL] = [], photos: [PhotosPickerItem] = [], model: AppModel) {
+        preparingTransfers += 1
         Task { @MainActor in
+            defer { preparingTransfers -= 1 }
             var copies: [PickedFile] = []
             do {
                 for url in urls {

@@ -6,7 +6,8 @@ Control a Windows, macOS, or Linux computer from an iPhone or iPad (automaticall
 
 - **Requirements**: iOS / iPadOS 16.0+ (arm64).
 - **Install** the unsigned IPA from [rcY Releases](https://github.com/YChen0317/rcY/releases) when available, or get the `remote-control-ios-unsigned` artifact from [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml). Sign it with your Apple ID using Sideloadly or AltStore. Enable **Developer Mode** in **Settings → Privacy & Security** and trust the developer certificate. Free Apple IDs require re-signing every seven days.
-- **Check for Updates** looks for `ios-v*` releases. Other tags and Actions builds may also contain an IPA. To update, download and sign the new package. See [builds and version numbers](../../apps/rc-ios/README.md#ci-and-ipa-versions).
+- **Settings → Software Update** shows the current version and release notes. The app checks `ios-v*` and `v*` releases with an IPA at launch, when you switch channels, or on request. Stable (default) includes final releases. Pre-release includes both previews and final releases. Switching back keeps your installed version until a newer stable release arrives. Remind Me Later snoozes this version for 24 hours.
+- Choose **Download Now** or enable **Automatically Download Updates**. The app checks the file size and SHA-256 and lets you retry on failure. Once sessions and transfers finish, select **Export IPA** and sign the package with Sideloadly or AltStore to install it. See [builds and version numbers](../../apps/rc-ios/README.md#ci-and-ipa-versions).
 
 > [!IMPORTANT]
 > **Version Compatibility**: Major releases are **not guaranteed to stay compatible with older versions**. When updating across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** to avoid connection failures or mid-session disconnects.
@@ -38,4 +39,3 @@ Connecting lands on the **PC Hub** (Devices → Hub → Full Screen) with live d
 
 - Hosting / being controlled by other devices.
 - Physical or on-screen gamepads.
-- In-app self-updates.

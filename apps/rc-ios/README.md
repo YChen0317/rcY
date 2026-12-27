@@ -66,4 +66,4 @@ Both use the workflow run number for `CFBundleVersion`. To check a downloaded ar
 python3 -I apps/rc-ios/scripts/verify-ipa.py "$IPA" "$VERSION" "$RUN_NUMBER"
 ```
 
-The in-app checker looks for `ios-v*` releases. It does not list Actions artifacts. Sign the IPA before installing it on a device.
+The in-app checker selects the newest `ios-v*` or `v*` release with `remote-control-ios-unsigned.ipa` in the selected channel. It checks the file size against the release metadata and the SHA-256 digest against both GitHub and `SHA256SUMS` before offering to export the IPA. Sign it before installing on a device. Actions artifacts remain a separate manual download.
