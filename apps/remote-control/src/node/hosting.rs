@@ -820,8 +820,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
                 Ok((_, st)) => st,
                 Err(code) => return reject(peer, code, "text permission refused"),
             };
-            #[cfg(windows)]
-            if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+            #[cfg(win_mac_desktop)]
+            if let Err(code) = check_install(&sh, &_st) { return reject(peer, code, "update handoff"); }
             let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
             tracked
@@ -842,8 +842,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
             let Ok(grant) = outbound_file_access(&sh, &st, peer) else {
                 return reject(peer, net::CLOSE_DENIED, "file offer denied");
             };
-            #[cfg(windows)]
-            if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+            #[cfg(win_mac_desktop)]
+            if let Err(code) = check_install(&sh, &st) { return reject(peer, code, "update handoff"); }
             let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), true, false);
             sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
             (grant, tracked)
@@ -869,8 +869,8 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
     };
     let (configured, _tracked) = {
         let st = sh.st.lock().unwrap();
-        #[cfg(windows)]
-        if let Err(code) = check_update_handoff(&sh.pending_update) { return reject(peer, code, "update handoff"); }
+        #[cfg(win_mac_desktop)]
+        if let Err(code) = check_install(&sh, &st) { return reject(peer, code, "update handoff"); }
         let tracked = FileConnectionGuard::new(&sh, conn.stable_id(), false, true);
         sh.files.connections.lock().unwrap().insert(conn.stable_id(), (peer, conn.clone()));
         (st.settings.file_save_dir.clone(), tracked)
@@ -921,6 +921,8 @@ async fn file_identity_keeps_direct_peers_and_checks_service_delegation() -> Res
 pub(super) async fn dial_fresh(sh: &Arc<Shared>, target: EndpointId, alpn: &[u8]) -> Result<Connection> {
     let ((addrs, relays), redial, file_lease) = {
         let st = sh.st.lock().unwrap();
+        #[cfg(win_mac_desktop)]
+        check_install(sh, &st).map_err(|_| anyhow!("update handoff"))?;
         // Same admission fence as the final renewal check, before taking an endpoint handle.
         let lease = (alpn == rc_proto::files::FILES_ALPN).then(|| sh.outbound_files.clone());
         (sh.session_plan(&st, &target), st.peers.get(&target).map(|p| p.redial), lease)
@@ -986,7 +988,7 @@ impl Shared {
     }
 }
 
-pub(super) fn term_lease(sh: &Shared, target: EndpointId, open: &term::Open) -> TermLease {
+pub(super) fn term_lease(sh: &Shared, target: EndpointId, open: &term::Open) -> Result<TermLease> {
     let scope = if crate::files::browser::is_desktop_drop(open) {
         TermScope::DesktopDrop
     } else if background_request(open) {
@@ -995,13 +997,15 @@ pub(super) fn term_lease(sh: &Shared, target: EndpointId, open: &term::Open) -> 
         TermScope::Terminal
     };
     let _admission = sh.st.lock().unwrap();
+    #[cfg(win_mac_desktop)]
+    check_install(sh, &_admission).map_err(|_| anyhow!("update handoff"))?;
     let mut pool = sh.term_pool.lock().unwrap();
     let entry = pool.entry((target, scope)).or_insert_with(|| Arc::new(TermEntry {
         conn: Default::default(),
         usage: Mutex::new(TermUsage { active_streams: 0, last_idle: Instant::now() }),
     }));
     entry.usage.lock().unwrap().active_streams += 1;
-    TermLease(entry.clone())
+    Ok(TermLease(entry.clone()))
 }
 
 async fn evict_term(lease: &TermLease, failed: &Connection) {
@@ -1052,7 +1056,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
     open.proof.clear();
 
-    let lease = term_lease(&sh, target, &open);
+    let lease = term_lease(&sh, target, &open)?;
     let (mut conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
         Ok(x) => x,
         Err(e) => {
@@ -1179,8 +1183,8 @@ fn background_request(open: &term::Open) -> bool {
 async fn admit_background(sh: &Shared, device: EndpointId, conn: &Connection) -> Result<(String, Permit), u32> {
     let unlocked = unlock_check(sh, Access::Command).await;
     let mut st = sh.st.lock().unwrap();
-    #[cfg(windows)]
-    check_update_handoff(&sh.pending_update)?;
+    #[cfg(win_mac_desktop)]
+    check_install(sh, &st)?;
     if device == sh.me || st.store.is_forgotten(&device) { return Err(net::CLOSE_NOT_MET); }
     check_access(&st, &device, Access::Command, unlocked)?;
     if sh.is_stopped() || conn.close_reason().is_some() { return Err(net::CLOSE_STOPPED); }
@@ -1257,8 +1261,8 @@ async fn admit_terminal(
     #[cfg(win_mac_desktop)]
     if crate::files::browser::is_desktop_drop(open) {
         let mut st = sh.st.lock().unwrap();
-        #[cfg(windows)]
-        check_update_handoff(&sh.pending_update)?;
+        #[cfg(win_mac_desktop)]
+        check_install(sh, &st)?;
         let source = active_drop_session(sh, &st, device).ok_or(net::CLOSE_DENIED)?;
         if conn.close_reason().is_some() { return Err(net::CLOSE_DISCONNECTED); }
         let own = st.store.get(&device).is_some_and(|d| d.auto_accept);
@@ -1294,8 +1298,8 @@ fn admit_kvm<'a>(sh: &'a Shared, device: EndpointId, conn: &Connection) -> Resul
     // The proof was checked by serve_term. Recheck the saved grant under
     // the same lock as revoke, without acquiring a desktop/terminal use.
     let mut st = sh.st.lock().unwrap();
-    #[cfg(windows)]
-    check_update_handoff(&sh.pending_update)?;
+    #[cfg(win_mac_desktop)]
+    check_install(sh, &st)?;
     check_access(&st, &device, Access::Shell, desktop_unlocked)?;
     if sh.is_stopped() || conn.close_reason().is_some() { return Err(net::CLOSE_STOPPED); }
     if st.kvm.is_some() { return Err(net::CLOSE_BUSY); }
@@ -1326,10 +1330,10 @@ async fn background_ssh_survives_desktop_drop_connection_close() -> Result<()> {
     let ssh = term::Open::basic(term::What::WslSsh, String::new(), String::new());
     let mut upload = term::Open::basic(term::What::Put, "~/Downloads/test".into(), "rcy/desktop-drop/1".into());
     upload.flags = term::protocol::FLAG_SAFE_FILE;
-    let ssh_lease = term_lease(sh, id, &ssh);
-    let upload_lease = term_lease(sh, id, &upload);
+    let ssh_lease = term_lease(sh, id, &ssh)?;
+    let upload_lease = term_lease(sh, id, &upload)?;
     assert!(!Arc::ptr_eq(&ssh_lease.0, &upload_lease.0));
-    assert!(Arc::ptr_eq(&ssh_lease.0, &term_lease(sh, id, &ssh).0));
+    assert!(Arc::ptr_eq(&ssh_lease.0, &term_lease(sh, id, &ssh)?.0));
 
     // A loopback peer exercises the actual iroh transport without launching WSL.
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -1740,6 +1744,16 @@ pub(super) fn check_access(
     Ok(())
 }
 
+#[cfg(win_mac_desktop)]
+pub(super) fn check_install(_sh: &Shared, st: &St) -> Result<(), u32> {
+    #[cfg(windows)]
+    check_update_handoff(&_sh.pending_update)?;
+    if st.install_owner.as_deref().is_some_and(super::state::process_alive) {
+        return Err(net::CLOSE_HANDOFF);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn check_update_handoff(update: &tokio::sync::Semaphore) -> Result<(), u32> {
     if update.is_closed() { Err(net::CLOSE_HANDOFF) } else { Ok(()) }
@@ -1780,8 +1794,8 @@ async fn admit_inner(
         }
         if conn.close_reason().is_some() { return Err(net::CLOSE_DISCONNECTED); }
         check_access(&st, &device, access, desktop_shown)?;
-        #[cfg(windows)]
-        check_update_handoff(&sh.pending_update)?;
+        #[cfg(win_mac_desktop)]
+        check_install(sh, &st)?;
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
@@ -1925,8 +1939,8 @@ async fn admit_inner(
         log!("answer for {name}: {answer:?}");
         let mut st = sh.st.lock().unwrap();
         st.asking = None;
-        #[cfg(windows)]
-        check_update_handoff(&sh.pending_update)?;
+        #[cfg(win_mac_desktop)]
+        check_install(sh, &st)?;
         if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
         match answer {
             Answer::Deny => return Err(net::CLOSE_DENIED),

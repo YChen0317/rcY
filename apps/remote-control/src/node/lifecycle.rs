@@ -293,6 +293,8 @@ impl Node {
             #[cfg(win_mac_desktop)]
             browser: None,
             active_terms: 0,
+            #[cfg(win_mac_desktop)]
+            install_owner: None,
             background: BTreeMap::new(),
             lobby_seen,
             lobby_window: None,
@@ -761,7 +763,7 @@ impl Shared {
     }
 }
 
-fn renewal_busy(sh: &Shared, st: &St) -> bool {
+pub(super) fn renewal_busy(sh: &Shared, st: &St) -> bool {
     st.hosting.is_some() || st.asking.is_some() || st.active_terms != 0 || !st.background.is_empty() || host::session_count() > 0
         || Arc::strong_count(&sh.outbound_files) > 1
         || sh.term_pool.lock().unwrap().values().any(|entry| entry.usage.lock().unwrap().active_streams != 0)

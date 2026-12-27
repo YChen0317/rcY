@@ -16,7 +16,12 @@ use sha2::{Digest, Sha256};
 
 pub use crate::release::{APP_VERSION, GITHUB_URL, manifest_urls};
 
-// Only a signing key controlled by the fork may enable self-update.
+pub(crate) mod github;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
+// CLI and remote administration require a separately signed executable manifest.
+// The lobby's local GitHub Releases flow never accepts a peer-provided manifest.
 const UPDATE_PUBLIC_KEY_HEX: &str = "";
 
 pub(crate) fn self_update_enabled() -> bool {
@@ -26,8 +31,8 @@ pub(crate) fn self_update_enabled() -> bool {
 fn require_update_key() -> Result<()> {
     if UPDATE_PUBLIC_KEY_HEX.is_empty() {
         bail!(crate::i18n::tr(
-            "rcY 尚未配置更新签名公钥，已禁用自动更新以防止覆盖本分支",
-            "rcY update signing key is not configured; self-update is disabled",
+            "命令行和远程更新需要配置 rcY 更新签名公钥",
+            "Command-line and remote updates require the rcY update signing key",
         ));
     }
     Ok(())
@@ -115,7 +120,7 @@ fn canonical_payload(version: &str, sha256: &str) -> Vec<u8> {
 
 fn decode_hex(s: &str, out: &mut [u8]) -> Result<()> {
     let s = s.trim();
-    if s.len() != out.len() * 2 {
+    if !s.is_ascii() || s.len() != out.len() * 2 {
         bail!("unexpected hex length: expected {}, got {}", out.len() * 2, s.len());
     }
     for (i, slot) in out.iter_mut().enumerate() {
@@ -135,87 +140,12 @@ fn encode_hex(bytes: &[u8]) -> String {
     s
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PreIdent {
-    Num(u64),
-    Text(String),
-}
-
-impl Ord for PreIdent {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        match (self, other) {
-            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
-            (PreIdent::Num(_), PreIdent::Text(_)) => Ordering::Less,
-            (PreIdent::Text(_), PreIdent::Num(_)) => Ordering::Greater,
-            (PreIdent::Text(a), PreIdent::Text(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreIdent {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SemVer {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    prerelease: Vec<PreIdent>,
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => self.prerelease.cmp(&other.prerelease),
-            })
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn parse_semver(raw: &str) -> Option<SemVer> {
-    let s = raw.trim().trim_start_matches('v').split('+').next()?;
-    let (core, pre_raw) = match s.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (s, None),
-    };
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let mut prerelease = Vec::new();
-    if let Some(pre) = pre_raw {
-        if pre.is_empty() {
-            return None;
-        }
-        for id in pre.split('.') {
-            if id.is_empty() {
-                return None;
-            }
-            prerelease.push(match id.parse::<u64>() {
-                Ok(n) => PreIdent::Num(n),
-                Err(_) => PreIdent::Text(id.to_string()),
-            });
-        }
-    }
-    Some(SemVer { major, minor, patch, prerelease })
+fn parse_semver(raw: &str) -> Option<semver::Version> {
+    let raw = raw.trim();
+    let mut v = semver::Version::parse(raw.strip_prefix('v').unwrap_or(raw)).ok()?;
+    // SemVer precedence ignores build metadata.
+    v.build = semver::BuildMetadata::EMPTY;
+    Some(v)
 }
 
 pub fn is_newer(remote: &str, current: &str) -> bool {
@@ -435,7 +365,7 @@ fn verify_pe_header(path: &Path) -> Result<()> {
             bail!("staged update is not a valid Windows executable (missing PE header)");
         }
         let machine = u16::from_le_bytes([buf[pe_off + 4], buf[pe_off + 5]]);
-        if !matches!(machine, 0x8664 | 0xAA64) {
+        if machine != 0x8664 {
             bail!("staged update has unsupported PE machine type 0x{machine:04x}");
         }
     }
@@ -588,7 +518,7 @@ pub fn spawn_apply_for_attempt(
 }
 
 #[cfg(not(windows))]
-fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
+pub(crate) fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
     if pid == 0 {
         return Ok(());
     }
@@ -603,7 +533,7 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
+pub(crate) fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
     use windows::Win32::{
         Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
@@ -664,7 +594,7 @@ pub fn can_apply_unattended(service_mode: bool) -> Result<()> {
     Ok(())
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -689,7 +619,7 @@ pub fn read_update_result(dir: &Path) -> Option<UpdateResult> {
     serde_json::from_str(&text).ok()
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -820,7 +750,7 @@ fn is_interactive_console() -> bool {
 }
 
 #[cfg(windows)]
-fn run_elevated_update(target: &Path) -> Result<()> {
+fn run_elevated_update(target: &Path, parameters: &str) -> Result<()> {
     use windows::{
         Win32::{
             Foundation::CloseHandle,
@@ -833,7 +763,7 @@ fn run_elevated_update(target: &Path) -> Result<()> {
         core::{HSTRING, w},
     };
     let file = HSTRING::from(target.as_os_str());
-    let params = HSTRING::from("update --yes");
+    let params = HSTRING::from(parameters);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -1094,7 +1024,8 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     let state_dir = canonical_state_dir(args.state_dir.as_deref(), &target, args.service);
     let _ = std::fs::create_dir_all(&state_dir);
     let _ = crate::service::redirect_to(&state_dir.join("update.log"));
-    let r = apply_update_inner(args, target, state_dir, false);
+    let verify = args.pid == 0 && !args.open_lobby;
+    let r = apply_update_inner(args, target, state_dir, verify);
     if let Err(e) = &r {
         crate::log!("apply-update failed: {e:#}");
     }
@@ -1106,6 +1037,9 @@ fn resolve_apply_target(args: &ApplyUpdateArgs) -> Result<PathBuf> {
         let target = crate::install::service_exe().context("read configured service executable")?;
         if cfg!(windows) && (!target.is_absolute() || !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))) {
             bail!("invalid configured service executable: {}", target.display());
+        }
+        if args.pid == 0 && !args.open_lobby && !crate::install::same_file(&target, &args.target) {
+            bail!("service executable changed during update");
         }
         Ok(target)
     } else {
@@ -1159,7 +1093,7 @@ fn apply_update_inner(
     args: ApplyUpdateArgs,
     target: PathBuf,
     state_dir: PathBuf,
-    interactive_cli: bool,
+    verify_after_swap: bool,
 ) -> Result<()> {
     let system = crate::install::current_process_is_system();
     let _lock = match acquire_update_lock_with_retry(&state_dir, Duration::from_secs(3)) {
@@ -1200,6 +1134,23 @@ fn apply_update_inner(
             return Err(e);
         }
     };
+    // A lobby download can live on another volume or in a user-writable
+    // directory. Copy into a fresh file beside the target before hashing it
+    // and stopping the service. Never move a user-owned file into Program Files.
+    #[cfg(windows)]
+    let local_copy;
+    #[cfg(windows)]
+    let staged = if staged != with_suffix(&target, ".new") {
+        // The installed EXE must not inherit FILE_ATTRIBUTE_TEMPORARY.
+        let mut copy = tempfile::Builder::new().suffix(".new").make_in(
+            target.parent().context("update target directory")?,
+            |path| std::fs::File::create_new(path),
+        )?;
+        io::copy(&mut std::fs::File::open(&staged)?, &mut copy)?;
+        copy.as_file().sync_all()?;
+        local_copy = copy.into_temp_path();
+        local_copy.to_path_buf()
+    } else { staged };
     let backup = with_suffix(&target, ".update-backup");
 
     if let Some(state) = load_pending(&state_dir)? {
@@ -1237,6 +1188,11 @@ fn apply_update_inner(
             .filter(|v| !v.is_empty())
             .context("expected version missing")?
             .to_string();
+        // This helper runs from the current installation, which may have
+        // advanced while the lobby waited for outstanding tasks or UAC.
+        if verify_after_swap && !is_newer(&expected_version, APP_VERSION) {
+            bail!("v{expected_version} does not supersede v{APP_VERSION}");
+        }
         let state = UpdateState {
             old_sha256: file_sha256(&target).with_context(|| format!("hash {}", target.display()))?,
             new_sha256,
@@ -1284,7 +1240,7 @@ fn apply_update_inner(
             verify_service_healthy(&target, pid, Some(&state.expected_version))?;
         } else if args.open_lobby {
             spawn_lobby_checked(&target)?;
-        } else if interactive_cli {
+        } else if verify_after_swap {
             verify_binary_runnable(&target, Some(&state.expected_version))?;
         }
         Ok(())
@@ -1326,6 +1282,7 @@ fn apply_update_inner(
 }
 
 pub fn schedule_stale_cleanup() {
+    #[cfg(windows)]
     let _ = std::thread::Builder::new().name("rc-update-cleanup".into()).spawn(|| {
         std::thread::sleep(Duration::from_secs(10));
         cleanup_stale_files();
@@ -1418,7 +1375,7 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
                 if e.kind() == io::ErrorKind::PermissionDenied && !is_user_admin() {
                     #[cfg(windows)]
                     if is_interactive_console() {
-                        run_elevated_update(&target)?;
+                        run_elevated_update(&target, "update --yes")?;
                         println!("Updated to v{next}.");
                         return Ok(());
                     }
@@ -1524,8 +1481,8 @@ mod tests {
 
     fn assert_update_disabled(error: anyhow::Error) {
         assert_eq!(error.to_string(), crate::i18n::tr(
-            "rcY 尚未配置更新签名公钥，已禁用自动更新以防止覆盖本分支",
-            "rcY update signing key is not configured; self-update is disabled",
+            "命令行和远程更新需要配置 rcY 更新签名公钥",
+            "Command-line and remote updates require the rcY update signing key",
         ));
     }
 

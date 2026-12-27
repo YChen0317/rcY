@@ -980,6 +980,11 @@ pub(crate) fn set_online(online: bool) {
 }
 
 #[cfg(win_mac_desktop)]
+pub(crate) fn scenes_busy() -> bool {
+    STATUS.lock().unwrap().mask() != 0 || scenes::remote_mask() != 0
+}
+
+#[cfg(win_mac_desktop)]
 pub(crate) fn scene_summary() -> String {
     let reported = STATUS.lock().unwrap().mask() | scenes::remote_mask();
     RuntimeStatus { reported, ..Default::default() }.summary(ONLINE.load(std::sync::atomic::Ordering::Acquire))

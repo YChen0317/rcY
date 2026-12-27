@@ -50,8 +50,8 @@ pub struct LobbyArgs {
     /// Start in the tray, without the window (at logon, with the service).
     #[arg(long, hide = true)]
     hidden: bool,
-    // Launch Services starts the upgraded app before the previous lobby exits.
-    #[cfg(target_os = "macos")]
+    // The new process starts before the old lobby releases its profile.
+    #[cfg(win_mac_desktop)]
     #[arg(long, hide = true, require_equals = true)]
     wait_for_update: Option<u32>,
 }
@@ -236,7 +236,7 @@ fn local_time() -> (i32, u32, u32, u32, u32, u32) {
 }
 
 pub fn run(a: LobbyArgs) -> Result<()> {
-    #[cfg(target_os = "macos")]
+    #[cfg(win_mac_desktop)]
     if let Some(pid) = a.wait_for_update {
         crate::update::wait_pid_exit(pid, 15_000)?;
     }

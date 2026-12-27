@@ -898,7 +898,7 @@ pub fn self_piped(args: &str) -> Result<Exec> {
 
 // CreateProcess receives a single string. Before a quote (including the
 // closing delimiter), double all backslashes and escape any literal quote.
-fn win32_command_line(exe: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn win32_command_line(exe: &Path, args: &[&str]) -> Result<String> {
     let exe = exe.to_str().context("non-Unicode executable path")?;
     anyhow::ensure!(!exe.contains(['\0', '"']), "invalid executable path");
     let mut cmd = format!("\"{exe}\"");

@@ -61,6 +61,8 @@ mod remote_admin;
 #[cfg(win_mac_desktop)]
 mod rcy_panel;
 mod settings;
+mod software_update;
+use software_update::SelfUpdate;
 mod widgets;
 
 use self::{
@@ -128,124 +130,6 @@ struct Confirm {
     /// The other side can be told now.
     pub(super) there: bool,
 }
-
-#[derive(Clone, Default)]
-enum UpdatePhase {
-    #[default]
-    Idle,
-    Checking,
-    UpToDate,
-    Available(crate::update::Manifest),
-    Downloading {
-        version: String,
-        done: u64,
-        total: Option<u64>,
-    },
-    ReadyToApply(std::path::PathBuf, String, String),
-    Error(String),
-}
-
-#[derive(Clone, Default)]
-struct SelfUpdate {
-    pub(super) state: Arc<Mutex<UpdatePhase>>,
-}
-
-impl SelfUpdate {
-    fn snapshot(&self) -> UpdatePhase {
-        self.state.lock().unwrap().clone()
-    }
-
-    fn take_ready(&self) -> Option<(std::path::PathBuf, String, String)> {
-        let mut s = self.state.lock().unwrap();
-        if let UpdatePhase::ReadyToApply(path, ver, sha) = &*s {
-            let out = (path.clone(), ver.clone(), sha.clone());
-            *s = UpdatePhase::Idle;
-            Some(out)
-        } else {
-            None
-        }
-    }
-
-    fn fail(&self, msg: String) {
-        *self.state.lock().unwrap() = UpdatePhase::Error(msg);
-    }
-
-    fn handle_spawn(&self, ctx: &egui::Context, result: std::io::Result<std::thread::JoinHandle<()>>) {
-        if let Err(err) = result {
-            self.fail(err.to_string());
-            ctx.request_repaint();
-        }
-    }
-
-    fn start_check(&self, ctx: &egui::Context) {
-        if super::backend::PREVIEW {
-            self.fail(tr("预览版不检查更新", "The preview does not check for updates").into());
-            ctx.request_repaint();
-            return;
-        }
-        {
-            let mut s = self.state.lock().unwrap();
-            if matches!(*s, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..)) {
-                return;
-            }
-            *s = UpdatePhase::Checking;
-        }
-        ctx.request_repaint();
-        let state = self.state.clone();
-        let worker_ctx = ctx.clone();
-        let result = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => match rt.block_on(crate::update::check()) {
-                    Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
-                    Ok(crate::update::CheckResult::Available(m)) => UpdatePhase::Available(m),
-                    Err(e) => UpdatePhase::Error(format!("{e:#}")),
-                },
-                Err(e) => UpdatePhase::Error(format!("{e:#}")),
-            };
-            *state.lock().unwrap() = next;
-            worker_ctx.request_repaint();
-        });
-        self.handle_spawn(ctx, result);
-    }
-
-    fn start_download(&self, ctx: &egui::Context, manifest: crate::update::Manifest) {
-        let version = manifest.version.trim().trim_start_matches('v').to_string();
-        {
-            let mut s = self.state.lock().unwrap();
-            if matches!(*s, UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..)) {
-                return;
-            }
-            *s = UpdatePhase::Downloading { version: version.clone(), done: 0, total: None };
-        }
-        ctx.request_repaint();
-        let state = self.state.clone();
-        let worker_ctx = ctx.clone();
-        let result = std::thread::Builder::new().name("update-dl".into()).spawn(move || {
-            let mut last_repaint = Instant::now();
-            let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => match rt.block_on(crate::update::download_and_stage(&manifest, |done, total| {
-                    *state.lock().unwrap() = UpdatePhase::Downloading {
-                        version: version.clone(),
-                        done,
-                        total,
-                    };
-                    if last_repaint.elapsed() >= Duration::from_millis(80) || Some(done) == total {
-                        last_repaint = Instant::now();
-                        worker_ctx.request_repaint();
-                    }
-                })) {
-                    Ok(path) => UpdatePhase::ReadyToApply(path, version.clone(), manifest.sha256.clone()),
-                    Err(e) => UpdatePhase::Error(format!("{e:#}")),
-                },
-                Err(e) => UpdatePhase::Error(format!("{e:#}")),
-            };
-            *state.lock().unwrap() = next;
-            worker_ctx.request_repaint();
-        });
-        self.handle_spawn(ctx, result);
-    }
-}
-
 
 struct QrPop {
     pub(super) code: String,
@@ -379,6 +263,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             });
             #[cfg(win_mac_desktop)]
             rcy_panel::report_desktop(&b);
+            let self_update = SelfUpdate::new(ctx, b.profile_key());
             App {
                 hwnd,
                 b,
@@ -431,7 +316,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 ai_skill_expanded: false,
                 #[cfg(win_mac_desktop)]
                 skill_export_picker: None,
-                self_update: SelfUpdate::default(),
+                self_update,
                 net_check: NetCheck::default(),
                 host_only: false,
                 fleet_mode: false,
@@ -530,6 +415,10 @@ impl host::LobbyApp for App {
 
     fn bg_ambient(&self) -> host::BgAmbient {
         window_background(|| !self.hosting_active && self.b.sessions().is_empty())
+    }
+
+    fn background_tick(&mut self, ctx: &egui::Context) -> Option<Duration> {
+        self.poll_update(ctx, &self.b.snap(), false)
     }
 
     fn on_close(&mut self, ctx: &egui::Context) {
@@ -702,33 +591,8 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if let Some((stage, expected_ver, expected_sha)) = self.self_update.take_ready() {
-            let controlling_others = !self.b.sessions().is_empty();
-            let being_controlled = snap.hosting.is_some();
-            if controlling_others {
-                let msg = tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating");
-                self.self_update.fail(msg.into());
-                self.toast(Tone::Warn, msg);
-            } else {
-                let svc = self.b.service_installed() && !self.b.service_other();
-                if being_controlled
-                    && let Err(e) = crate::update::can_apply_unattended(svc)
-                {
-                    let msg = format!("{e:#}");
-                    self.self_update.fail(msg.clone());
-                    self.toast(Tone::Warn, msg);
-                } else if let Err(e) = crate::update::spawn_apply_for_attempt(
-                    &stage, svc, true, Some(&expected_ver), Some(&expected_sha), None, None,
-                ) {
-                    let msg = format!("{e:#}");
-                    self.self_update.fail(msg.clone());
-                    self.toast(Tone::Err, msg);
-                } else {
-                    self.b.prepare_for_self_update();
-                    crate::goaway::done();
-                    std::process::exit(0);
-                }
-            }
+        if let Some(delay) = self.poll_update(&ctx, &snap, true) {
+            ctx.request_repaint_after(delay);
         }
         if self.confirm.is_none() && self.text_send.is_none() {
             self.paste_anywhere(&ctx);
@@ -1368,20 +1232,6 @@ mod tests {
                 assert!(!event.is_current(2));
                 assert!(event.is_current(1));
             }
-        }
-    }
-
-    #[test]
-    fn failed_update_worker_spawn_leaves_both_busy_phases() {
-        let update = SelfUpdate::default();
-        let ctx = egui::Context::default();
-        for phase in [
-            UpdatePhase::Checking,
-            UpdatePhase::Downloading { version: "test".into(), done: 0, total: None },
-        ] {
-            *update.state.lock().unwrap() = phase;
-            update.handle_spawn(&ctx, Err(std::io::Error::other("spawn failed")));
-            assert!(matches!(update.snapshot(), UpdatePhase::Error(msg) if msg == "spawn failed"));
         }
     }
 
