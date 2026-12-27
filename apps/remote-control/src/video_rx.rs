@@ -60,7 +60,7 @@ struct FrameQueueState {
     generation: u64,
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
-    undrained_since: Option<Instant>,
+    burst_until: Option<Instant>,
     queued_bytes: usize,
     woken: bool,
     closed: bool,
@@ -90,11 +90,11 @@ impl FrameQueueState {
             self.queued_bytes -= out.iter().map(|f| f.data.len()).sum::<usize>();
             // A full decode batch consumed within this window outpaces even
             // 240 fps. A second check that takes nothing is not progress.
-            if take > 0 { self.undrained_since = Some(now); }
+            if take > 0 { self.burst_until = Some(now + BURST_WINDOW); }
             return;
         }
         std::mem::swap(&mut self.frames, out);
-        self.undrained_since = None;
+        self.burst_until = None;
         self.queued_bytes = 0;
     }
 }
@@ -106,7 +106,7 @@ impl FrameQueue {
         s.generation = s.generation.checked_add(1).expect("reader generation exhausted");
         s.first_idr = None;
         s.frames.clear();
-        s.undrained_since = None;
+        s.burst_until = None;
         s.queued_bytes = 0;
         s.generation
     }
@@ -133,17 +133,22 @@ impl FrameQueue {
             if !f.data.is_empty() { s.first_idr.get_or_insert(f.complete_at); }
             // Always accept the recovery key, even if it alone exceeds the byte budget.
             s.frames.clear();
-            s.undrained_since = None;
+            s.burst_until = None;
             s.queued_bytes = 0;
         } else if s.queued_bytes + f.data.len() > FRAME_QUEUE_BYTE_CAP
             || s.frames.len() >= BURST_FRAME_CAP
-            || (s.frames.len() >= FRAME_QUEUE_CAP
-                && s.undrained_since.is_some_and(|t| now.saturating_duration_since(t) >= BURST_WINDOW))
+            || (s.frames.len() >= FRAME_QUEUE_CAP && s.burst_until.is_none_or(|end| now >= end))
         {
             return FramePush::DroppedPFrame;
         }
-        // complete_at is assembly time and can run backwards after a resend.
-        s.undrained_since.get_or_insert(now);
+        // A retained picture can predate a new burst. Allow 4 ms per
+        // remaining normal slot, measured from actual insertion (assembly
+        // order can reverse on repair). Once full, arrivals cannot extend it.
+        if s.frames.len() < FRAME_QUEUE_CAP {
+            let slots = FRAME_QUEUE_CAP - s.frames.len();
+            let end = now + BURST_WINDOW * slots as u32 / FRAME_QUEUE_CAP as u32;
+            s.burst_until = Some(s.burst_until.map_or(end, |prev| prev.max(end)));
+        }
         s.queued_bytes += f.data.len();
         s.frames.push(f);
         self.cv.notify_one();
@@ -494,6 +499,27 @@ mod tests {
         assert!(matches!(push(overflow), FramePush::DroppedPFrame));
         let frames = q.take_wait(Duration::ZERO).unwrap();
         assert!(frames.iter().map(|f| f.frame).eq(0..overflow));
+    }
+
+    #[test]
+    fn a_retained_tail_does_not_age_a_later_burst() {
+        let t = Instant::now();
+        let q = FrameQueue::default();
+        for i in 0..3 {
+            let f = Delivered { complete_at: t, ..mk_frame(i, false) };
+            assert!(matches!(q.push_at(None, f, t), FramePush::Queued));
+        }
+        let mut batch = Vec::new();
+        q.inner.lock().unwrap().drain_into(&mut batch, 1, None, t);
+        assert_eq!(batch.len(), 2);
+        // A single picture was left for the next refresh. A new burst
+        // arrived 45 ms later while the presenter was still blocked.
+        let next = t + Duration::from_millis(45);
+        for i in 3..=32 {
+            let at = next + Duration::from_micros((i - 3) as u64 * 100);
+            assert!(matches!(q.push_at(None, mk_frame(i, false), at), FramePush::Queued), "frame {i}");
+        }
+        assert!(matches!(q.push_at(None, mk_frame(33, false), next + BURST_WINDOW), FramePush::DroppedPFrame));
     }
 
     #[test]
