@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "netshape"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "nettest"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4951,7 +4951,7 @@ dependencies = [
 
 [[package]]
 name = "rc-android"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -4968,7 +4968,7 @@ dependencies = [
 
 [[package]]
 name = "rc-audio"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4978,7 +4978,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ident"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bs58",
@@ -4987,7 +4987,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ios"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -4999,7 +4999,7 @@ dependencies = [
 
 [[package]]
 name = "rc-mobile"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5022,7 +5022,7 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "fastrand",
@@ -5037,7 +5037,7 @@ dependencies = [
 
 [[package]]
 name = "rc-node"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -5051,7 +5051,7 @@ dependencies = [
 
 [[package]]
 name = "rc-proto"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5060,7 +5060,7 @@ dependencies = [
 
 [[package]]
 name = "rc-relay"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5091,14 +5091,14 @@ dependencies = [
 
 [[package]]
 name = "rc-stream"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "reed-solomon-simd",
 ]
 
 [[package]]
 name = "rc-viewer"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5260,7 +5260,7 @@ dependencies = [
 
 [[package]]
 name = "remote-control"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
