@@ -1083,7 +1083,7 @@ impl App {
             (rgba(0xffffff, 0.075), rgba(0xffffff, 0.11), rgba(0xffffff, 0.14), 4.0, 14.0, -4.0, rgba(0x000000, 0.45))
         };
         dev_shadow(&p, split_rect, 19.0, sh_dy, sh_blur, sh_spread, sh_col.gamma_multiply(fade));
-        p.rect_filled(split_rect, 19.0, pill_bg.gamma_multiply(fade));
+        p.rect_filled(split_rect, 19.0, wallpaper::card_fill(ui, pill_bg.gamma_multiply(fade)));
 
         // Left half (`split-main`) hover / copied background.
         let left_cr = CornerRadius { nw: 19, sw: 19, ne: 0, se: 0 };
@@ -1483,7 +1483,7 @@ impl App {
             c.text2,
         );
         let lw = label.size().x;
-        ui.painter().galley(pos2(x, y + 14.0 - label.size().y / 2.0), label, c.text2);
+        wallpaper::heading(ui, pos2(x, y + 14.0), label, None);
         x += lw + 6.0;
         for code in &snap.codes {
             let age = ago(code.age_s);
@@ -1498,7 +1498,7 @@ impl App {
             }
             let chip = Rect::from_min_size(pos2(x, y), vec2(cw, 28.0));
             let p = ui.painter();
-            p.rect_filled(chip, 14.0, c.card);
+            p.rect_filled(chip, 14.0, wallpaper::card_fill(ui, c.card));
             p.rect_stroke(chip, 14.0, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
             p.galley(pos2(chip.left() + 12.0, chip.center().y - g.size().y / 2.0), g, c.text);
             if btn.show_at(ui, Id::new(("dev-revoke", &code.token)), chip.right() - 3.0, chip.center().y).clicked() {
@@ -1590,7 +1590,7 @@ impl App {
         let p = child.painter().clone();
         let (dy, blur, spread, sh) = dev_sh_sm();
         dev_shadow(&p, rect, DEV_RADIUS, dy, blur, spread, sh);
-        p.rect_filled(rect, DEV_RADIUS, c.card);
+        p.rect_filled(rect, DEV_RADIUS, wallpaper::card_fill(ui, c.card));
         p.rect_stroke(rect, DEV_RADIUS, Stroke::new(1.0, c.amber_tint), StrokeKind::Inside);
         p.galley(pos2(rect.left() + 16.0, rect.top() + 12.0), g, c.text2);
         let by = rect.top() + 12.0 + gh + 10.0 + 16.0;
@@ -1660,6 +1660,7 @@ impl App {
         let p = child.painter().clone();
         let cx = area.center().x;
         let icon = Rect::from_center_size(pos2(cx, top.y + 70.0 + 33.0), Vec2::splat(66.0));
+        wallpaper::empty_backdrop(&child, area);
         p.rect_filled(icon, 22.0, c.fill);
         dev_glyph(&p, icon.center(), ic::DEVICES, 30.0, c.text2, 0.0);
         let y = icon.bottom() + 14.0;
@@ -1689,6 +1690,7 @@ impl App {
         let p = child.painter().clone();
         let cx = area.center().x;
         let icon = Rect::from_center_size(pos2(cx, top.y + 70.0 + 33.0), Vec2::splat(66.0));
+        wallpaper::empty_backdrop(&child, area);
         p.rect_filled(icon, 22.0, c.fill);
         dev_glyph(&p, icon.center(), ic::FOLDER, 28.0, c.text2, 0.0);
         let y = icon.bottom() + 14.0;
@@ -1717,7 +1719,7 @@ impl App {
             dev_shadow(&p, rect, r, 12.0, 30.0, -10.0, dev_glow());
             p.rect_stroke(rect.expand(2.5), r + 2.5, Stroke::new(5.0, dev_tint(false)), StrokeKind::Middle);
         }
-        p.rect_filled(rect, r, c.field.lerp_to_gamma(c.field_focus, bg_t));
+        p.rect_filled(rect, r, wallpaper::card_fill(ui, c.field.lerp_to_gamma(c.field_focus, bg_t)));
         if ring {
             p.rect_stroke(rect, r, Stroke::new(1.5, dev_blue()), StrokeKind::Inside);
         } else {

@@ -715,7 +715,7 @@ pub(super) fn banner(ui: &mut egui::Ui, tint: Tint, lead: Lead, text: &str, butt
         child.multiply_opacity(k.clamp(0.0, 1.0));
     }
     Frame::new()
-        .fill(fill)
+        .fill(wallpaper::card_fill(ui, fill))
         .stroke(Stroke::new(1.0, fill))
         .corner_radius(16)
         .inner_margin(Margin { left: 16, right: 10, top: 10, bottom: 10 })

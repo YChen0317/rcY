@@ -171,9 +171,23 @@ fn active(ui: &egui::Ui) -> bool {
     ui.ctx().data(|d| d.get_temp::<bool>(Id::new("lobby-wallpaper"))).unwrap_or(false)
 }
 
-/// Existing translucent cards need a local backing over high-contrast photos.
+/// Match the headings' minimum opacity, even for a nearly clear control
+/// (e.g. white connection-code text on a 7.5% white pill in dark mode).
 pub(super) fn card_fill(ui: &egui::Ui, fill: Color32) -> Color32 {
-    if active(ui) { dev_over(fill, pal().solid.gamma_multiply(if theme::light() { 0.36 } else { 0.75 })) } else { fill }
+    const MIN_ALPHA: u8 = 199; // 78%
+    if fill.a() >= MIN_ALPHA || !active(ui) {
+        return fill;
+    }
+    // alpha(over) = alpha(fill) + (1 - alpha(fill)) * alpha(backing)
+    let backing = f32::from(MIN_ALPHA - fill.a()) / f32::from(255 - fill.a());
+    dev_over(fill, pal().solid.gamma_multiply(backing))
+}
+
+pub(super) fn empty_backdrop(ui: &egui::Ui, area: Rect) {
+    if active(ui) {
+        // Keep the margins clear around the empty-state icon and instructions.
+        ui.painter().rect_filled(area.shrink2(vec2(4.0, 54.0)), 18.0, pal().solid.gamma_multiply(0.78));
+    }
 }
 
 /// Keep the title and its note on one surface when they sit directly on a photo.
@@ -418,6 +432,30 @@ mod tests {
         assert_eq!(settings.overlay(theme), (theme.gamma_multiply(0.65), theme.gamma_multiply(0.15)));
         settings.strength = 0;
         assert_eq!(settings.overlay(theme), (Color32::TRANSPARENT, Color32::TRANSPARENT));
+    }
+
+    #[test]
+    fn controls_and_empty_state_get_backing_only_over_a_photo() {
+        let ctx = egui::Context::default();
+        for visible in [false, true, false] {
+            let output = ctx.run_ui(Default::default(), |ui| {
+                ui.ctx().data_mut(|d| d.insert_temp(Id::new("lobby-wallpaper"), visible));
+                for fill in [rgba(0xffffff, 0.075), DARK.field, LIGHT.green_tint, LIGHT.card, LIGHT.fill_hover] {
+                    let backed = card_fill(ui, fill);
+                    if !visible || fill.a() >= 199 {
+                        assert_eq!(backed, fill);
+                    } else {
+                        // Even a pure black/white photo can only move each
+                        // channel by the remaining 22% of its range.
+                        let white = dev_over(backed, Color32::WHITE);
+                        let black = dev_over(backed, Color32::BLACK);
+                        assert!(white.r() - black.r() <= 57);
+                    }
+                }
+                empty_backdrop(ui, Rect::from_min_size(Pos2::ZERO, vec2(440.0, 280.0)));
+            });
+            assert_eq!(!output.shapes.is_empty(), visible);
+        }
     }
 
     #[test]
