@@ -403,6 +403,11 @@ impl Assembler {
 
     /// Attributes the packet strictly by the `path_epoch` stamped in its wire header.
     pub fn push(&mut self, datagram: &[u8], now: Instant) -> Option<Completed> {
+        self.push_with_progress(datagram, now, |_| {})
+    }
+
+    /// Only new shards of an incomplete picture advance its repair timer.
+    pub fn push_with_progress(&mut self, datagram: &[u8], now: Instant, progress: impl FnOnce(u32)) -> Option<Completed> {
         let (h, body) = ShardHeader::parse(datagram)?;
         let pkt_epoch = u64::from(h.path_epoch);
         if self.expected_epoch == Some(pkt_epoch) {
@@ -450,6 +455,7 @@ impl Assembler {
         if p.done.is_some() {
             return None;
         }
+        progress(h.frame);
         p.resent_used |= resent;
         let (slab, index) = if i < h.data as usize {
             (&mut p.slab, i)
