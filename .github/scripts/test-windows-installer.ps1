@@ -130,10 +130,13 @@ try {
     if ((Get-RcService).State -ne 'Running') { throw 'Service could not restart' }
 
     Write-Host 'Remove the installed service and keep user files'
+    $updateLock = "$dir\update.lock"
+    [IO.File]::WriteAllBytes($updateLock, [byte[]]::new(0))
     if (!(Test-Path $run)) { New-Item -Path $run | Out-Null }
     New-ItemProperty -Path $run -Name remote-control -Value ('"' + $exe + '" lobby --hidden') | Out-Null
     Remove-PackageUnderTest
     if (Get-RcService) { throw 'Installed service left behind' }
+    if (Test-Path -LiteralPath $updateLock) { throw 'Stale update lock' }
     if (Get-ItemProperty $run -Name remote-control -ErrorAction SilentlyContinue) { throw 'Stale logon entry' }
     if ((Get-Content "$dir\keep.txt") -ne 'external file' -or (Get-ProfileDigest) -ne $before) {
         throw 'Uninstall changed user files'
@@ -146,7 +149,10 @@ try {
     $portable = Get-RcService
     if ($portable.State -ne 'Running') { throw 'Portable service failed to start' }
     Install-PackageUnderTest $Setup $version
+    Set-Content -LiteralPath $updateLock 'external file'
     Remove-PackageUnderTest
+    if ((Get-Content -LiteralPath $updateLock) -ne 'external file') { throw 'Removed unrelated file' }
+    Remove-Item -LiteralPath $updateLock
     $remaining = Get-RcService
     if ($remaining.State -ne 'Running' -or $remaining.ProcessId -ne $portable.ProcessId -or
         $remaining.PathName -ne $portable.PathName) { throw 'Setup or uninstall changed the portable service' }

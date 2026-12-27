@@ -167,17 +167,15 @@ begin
     end;
 end;
 
-procedure CurUninstallStepChanged(Step: TUninstallStep);
+procedure RemoveInstalledService;
 var
   FileHandle: TFileStream;
   Command: String;
 begin
-  if Step <> usUninstall then exit;
   if not FileExists(AppExe) then begin
     if RegQueryStringValue(HKLM, ServiceKey, 'ImagePath', Command) and
        (Pos(Lowercase(AppExe), Lowercase(Command)) > 0) then
       RaiseException(CustomMessage('Repair'));
-    RemoveStartupEntries;
     exit;
   end;
   Service('pause');
@@ -194,5 +192,22 @@ begin
   finally
     Resume;
   end;
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  LockPath: String;
+  Size: Int64;
+begin
+  if Step <> usUninstall then exit;
+  try
+    RemoveInstalledService;
+  except
+    SuppressibleMsgBox(GetExceptionMessage, mbError, MB_OK, IDOK);
+    Abort;
+  end;
   RemoveStartupEntries;
+  { Startup cleanup can create an empty lock next to the executable. }
+  LockPath := ExpandConstant('{app}\update.lock');
+  if FileSize64(LockPath, Size) and (Size = 0) then DeleteFile(LockPath);
 end;
