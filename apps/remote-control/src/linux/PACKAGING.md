@@ -12,13 +12,15 @@ The first two target glibc 2.28. Packaging rejects newer glibc requirements and 
 
 ## Install or run
 
-Desktop flavors are published as `.deb` packages: use `sudo apt install ./remote-control-desktop_1.3.3_amd64-legacy.deb` with your actual filename. Both desktop flavors install the same Debian package, `remote-control-desktop`, which conflicts with `remote-control-headless`. The legacy suffix distinguishes files, not installed package names. The packages use xz compression for older dpkg versions.
+The examples use `v0.2.0` on amd64. Substitute the release version (including any `-rc.N` suffix) and architecture. Check the downloaded file against the same release’s `SHA256SUMS`.
 
-Headless builds are published as portable `.tar.gz` archives:
+For desktop builds, install `rcY-v0.2.0-linux-amd64-desktop.deb` or run `sudo apt install ./rcY-v0.2.0-linux-amd64-desktop-legacy.deb` for older X11 systems. Both desktop flavors install the same Debian package, `remote-control-desktop`, which conflicts with `remote-control-headless`. The `-legacy` suffix only affects the filename. The packages use xz compression for older dpkg versions.
+
+For headless builds, extract the portable archive and run the binary from its original package directory.
 
 ```sh
-tar -xzf remote-control-headless_1.3.3_amd64.tar.gz
-cd remote-control-headless_1.3.3_amd64
+tar -xzf rcY-v0.2.0-linux-amd64-headless.tar.gz
+cd remote-control-headless_0.2.0_amd64
 ldd ./remote-control
 ./remote-control --version
 ./remote-control --help

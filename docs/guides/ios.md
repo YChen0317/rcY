@@ -5,7 +5,7 @@
 用 iPhone 或 iPad 控制 Windows、macOS 或 Linux 电脑（连接 Mac 时自动切换 Mac 键位与快捷键）。iOS / iPadOS 端只做主控，不能被控。
 
 - **系统要求**：iOS / iPadOS 16.0 及以上（arm64）。
-- **安装**。先查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 是否提供未签名 IPA，也可从 [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml) 下载 `remote-control-ios-unsigned` 产物。用 Sideloadly 或 AltStore 通过个人 Apple ID 签名安装。在「设置 → 隐私与安全性」开启开发者模式并信任对应证书。免费 Apple ID 每 7 天需重新签名。
+- **安装**。先查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 是否提供未签名 IPA（如 `rcY-v0.2.0-ios-arm64-unsigned.ipa`），也可从 [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml) 下载 `remote-control-ios-unsigned` 产物。用 Sideloadly 或 AltStore 通过个人 Apple ID 签名安装。在「设置 → 隐私与安全性」开启开发者模式并信任对应证书。免费 Apple ID 每 7 天需重新签名。
 - **更新**。打开「设置 → 软件更新」查看当前版本和更新说明。启动和切换通道时会检查带 IPA 的 `ios-v*` 或 `v*` 发布版，也可手动检查。Stable 默认只接收正式版，Pre-release 同时接收预发布版和正式版。切回 Stable 保留当前版本，直到有更高版本。「稍后提醒」会将本版本的提醒推迟 24 小时。
 - 点「立即下载」或开启「自动下载更新」。下载完成会核对文件大小和 SHA-256，失败可重试。会话和文件传输结束后点「导出 IPA」，用 Sideloadly 或 AltStore 重新签名安装。参见[构建与版本号说明](../../apps/rc-ios/README.md#ci-and-ipa-versions)。
 

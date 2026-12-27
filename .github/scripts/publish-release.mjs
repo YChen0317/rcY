@@ -22,6 +22,14 @@ function stripTagPrefix(rawTag) {
   return rawTag.replace(/^(?:pc-|android-|macos-|linux-|ios-|relay-)?v/, '');
 }
 
+function assetUrls(filePath) {
+  const name = path.basename(filePath);
+  const urls = [];
+  if (cnbRepo) urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);
+  urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/${name}`);
+  return urls;
+}
+
 function resolveReleaseNotes(rawTag, version) {
   if (notesEnv) return notesEnv;
   const keys = [rawTag, version].filter(Boolean);
@@ -104,13 +112,7 @@ async function buildManifest() {
     const payload = Buffer.from(`remote-control-update-v1\n${version}\n${sha256}\n`, 'utf8');
     const sig = crypto.sign(null, payload, privKey).toString('hex');
 
-    const urls = [];
-    if (cnbRepo) {
-      urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control.exe`);
-    }
-    urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control.exe`);
-
-    manifest = { version, sha256, notes, urls, sig };
+    manifest = { version, sha256, notes, urls: assetUrls(exePath), sig };
   } else if (inheritPc) {
     const { url, prev } = await fetchPreviousManifest();
     if (!prev.version || !prev.sha256 || !prev.sig || !Array.isArray(prev.urls)) {
@@ -145,17 +147,13 @@ async function buildManifest() {
     const offset = properties.match(/^rcyVersionCodeBase=(\d+)$/m);
     if (!offset) throw new Error('Missing rcyVersionCodeBase in gradle.properties');
     const code = Number(offset[1]) + base * 100 + stage;
-    const name = path.basename(apkPath);
-    const apkUrls = [];
-    if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);
-    apkUrls.push(`https://github.com/${githubRepo}/releases/download/${tag}/${name}`);
     manifest.android = {
       version,
       notes,
       code,
       sha256: crypto.createHash('sha256').update(apk).digest('hex'),
       size: apk.length,
-      urls: apkUrls,
+      urls: assetUrls(apkPath),
     };
   } else if (inheritAndroid) {
     const { url, prev } = await fetchPreviousManifest();

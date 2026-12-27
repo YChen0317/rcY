@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import yaml
 
@@ -37,7 +38,8 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.dist = self.root / "release-dist"
-        self.dist.mkdir()
+        self.builds = self.root / "release-builds"
+        self.builds.mkdir()
         scripts = self.root / ".github/scripts"
         scripts.mkdir(parents=True)
         shutil.copy(HERE / "publish-release.mjs", scripts)
@@ -92,6 +94,44 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(":app:assembleDebug", str(CI["android"]))
         self.assertNotIn("ANDROID_KEYSTORE", str(CI["android"]))
 
+    def test_windows_requires_both_packages(self):
+        for workflow in (CLIENT, CI):
+            steps = workflow["windows"]["steps"]
+            build = step(workflow["windows"], "Package and test Windows installer")
+            self.assertEqual(build["shell"], "pwsh")
+            self.assertIn("package-windows.ps1", build["run"])
+            paths = [s["with"]["path"] for s in steps[steps.index(build) + 1:]
+                     if s.get("uses", "").startswith("actions/upload-artifact@")]
+            for suffix in ("remote-control.exe", "-windows-x64-setup.exe"):
+                self.assertTrue(any(suffix in path for path in paths))
+        prepare = CLIENT["prepare"]
+        download = step(prepare, "Download Windows installer")
+        self.assertLess(prepare["steps"].index(download),
+                        prepare["steps"].index(step(prepare, "Check release assets and generate checksums")))
+        self.assertEqual(download["with"]["path"], "release-dist")
+        self.assertEqual(download["if"], step(prepare, "Describe Windows downloads")["if"])
+
+        self.dist.mkdir(exist_ok=True)
+        exe = self.dist / "remote-control.exe"
+        setup = self.dist / f"rcY-v{self.version}-windows-x64-setup.exe"
+        for binary in (exe, setup):
+            binary.write_bytes(b"fixture")
+        for missing in (exe, setup):
+            missing.unlink()
+            self.execute(prepare, "Describe Windows downloads", VERSION=self.version, fail=True)
+            missing.write_bytes(b"")
+            self.execute(prepare, "Describe Windows downloads", VERSION=self.version, fail=True)
+            missing.write_bytes(b"fixture")
+        self.check_bundle(dict(WINDOWS="true", VERSION=self.version, ANDROID="false"))
+        self.execute(prepare, "Prepare release notes", VERSION=self.version)
+        self.execute(prepare, "Describe Windows downloads", VERSION=self.version)
+        notes = (self.root / "release-notes.md").read_text()
+        for term in ("安装版", setup.name, "便携版", exe.name):
+            self.assertIn(term, notes)
+        self.execute(CLIENT["publish"], "Verify prepared release")
+        setup.write_bytes(b"changed")
+        self.execute(CLIENT["publish"], "Verify prepared release", fail=True)
+
     def test_android_elf_requires_aligned_loads_in_both_apks(self):
         check = runpy.run_path(str(HERE / "verify-android-elf.py"))["check_segments"]
         aligned = "  LOAD 0x001000 0x005000 0x0 0x200 0x200 R E 0x4000\n"
@@ -135,52 +175,113 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((self.root / "release-notes.md").read_text().strip())
 
     def test_verify_publication_rejects_tampering_after_rehearsal(self):
-        self.check_bundle(self.make_android_bundle("", 100400001))
+        self.check_bundle(self.make_bundle("", 100400001))
         self.execute(CLIENT["prepare"], "Prepare release notes", VERSION=self.version)
         self.execute(CLIENT["publish"], "Verify prepared release")
-        (self.dist / "remote-control.apk").write_bytes(b"substituted")
+        (self.dist / f"rcY-v{self.version}-android-arm64.apk").write_bytes(b"substituted")
         self.execute(CLIENT["publish"], "Verify prepared release", fail=True)
 
-    def make_android_bundle(self, tag, code):
-        plan = self.plan(tag)
-        dist = self.dist
-        for name in ("remote-control.exe", "remote-control-macos-arm64.zip", "remote-control.apk"):
-            (dist / name).write_bytes(b"fixture for " + name.encode())
+    def stage(self, plan, fail=False):
+        platforms = {k[6:].upper(): v for k, v in plan.items() if k.startswith("build_")}
+        self.execute(CLIENT["prepare"], "assets", VERSION=plan["version"], **platforms,
+                     MACOS_INTEL=str("x86_64" in plan["macos_targets"]).lower(), fail=fail)
+        return self.outputs()
+
+    def make_bundle(self, tag, code=None, *, target="auto", sign=False):
+        plan = self.plan(tag, target)
+        names = []
+        if plan["build_windows"] == "true":
+            names.append("remote-control.exe")
+        if plan["build_android"] == "true":
+            names.append("remote-control.apk")
+        if plan["build_macos"] == "true":
+            for mac in json.loads(plan["macos_targets"]):
+                names.append(f"remote-control-macos-{mac['arch']}.zip")
+        if plan["build_ios"] == "true":
+            names.append("remote-control-ios-unsigned.ipa")
+        if plan["build_linux"] == "true":
+            for arch in ("amd64", "arm64"):
+                for kind, suffix in (("headless", ".tar.gz"), ("desktop", ".deb"), ("desktop", "-legacy.deb")):
+                    names.append(f"remote-control-{kind}_{self.version}_{arch}{suffix}")
+        for name in names:
+            (self.builds / name).write_bytes(b"fixture for " + name.encode())
+        apk = self.builds / "remote-control.apk"
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest() if apk.exists() else ""
+        paths = self.stage(plan)
         tag = plan["manifest_tag"]
-        self.execute(CLIENT["prepare"], "Generate GitHub update manifest", TAG=tag, GITHUB_REPO="owner/rcY",
-                     EXE_PATH="release-dist/remote-control.exe", APK_PATH="release-dist/remote-control.apk",
-                     OUT_MANIFEST="release-dist/latest.json", UPDATE_SIGNING_KEY="")
-        return dict(VERSION=self.version, TAG=tag, WINDOWS="true", ANDROID="true", MACOS="true",
-                    MACOS_INTEL="false", LINUX="false", IOS="false", APK_CODE=str(code),
-                    APK_SHA256=hashlib.sha256((dist / "remote-control.apk").read_bytes()).hexdigest())
+        if plan["build_windows"] == "true" or plan["build_android"] == "true":
+            self.execute(CLIENT["prepare"], "Generate GitHub update manifest", TAG=tag, VERSION=plan["version"],
+                         GITHUB_REPO="owner/rcY", EXE_PATH=paths.get("exe", ""), APK_PATH=paths.get("apk", ""),
+                         OUT_MANIFEST="release-dist/latest.json", UPDATE_SIGNING_KEY=os.urandom(32).hex() if sign else "")
+        return dict(VERSION=plan["version"], TAG=tag, ANDROID=plan["build_android"],
+                    APK_PATH=paths.get("apk", ""), APK_CODE=str(code), APK_SHA256=digest)
 
     def check_bundle(self, env, fail=False):
         self.execute(CLIENT["prepare"], "Check release assets and generate checksums", fail=fail, **env)
 
     def test_signed_apk_metadata_rehearsal(self):
-        env = self.make_android_bundle("", 100400001)
+        env = self.make_bundle("", 100400001)
         self.check_bundle(env)
         self.execute(CLIENT["prepare"], "Prepare release notes", VERSION=self.version)
         manifest = json.loads((self.dist / "latest.json").read_text())
         self.assertEqual(set(manifest), {"android"})
         self.assertEqual(manifest["android"]["notes"], "- 本次更新")
+        self.assertEqual(manifest["android"]["urls"], [
+            "https://github.com/owner/rcY/releases/download/v1.4.0-rc.1/rcY-v1.4.0-rc.1-android-arm64.apk"
+        ])
         notes = (self.root / "release-notes.md").read_text()
         for term in ("本次更新", "Authenticode", "未经 Apple 公证"):
             self.assertIn(term, notes)
         self.assertNotIn("Previous", notes)
         self.assertEqual(len((self.dist / "SHA256SUMS").read_text().splitlines()), 4)
         self.execute(CLIENT["publish"], "Verify prepared release")
-        (self.dist / "remote-control.exe").write_text("changed")
+        (self.dist / f"rcY-v{self.version}-windows-x64.exe").write_text("changed")
         self.execute(CLIENT["publish"], "Verify prepared release", fail=True)
 
     def test_stable_version(self):
         self.set_version("1.4.0")
-        self.check_bundle(self.make_android_bundle("v1.4.0", 100400099))
+        self.check_bundle(self.make_bundle("v1.4.0", 100400099, sign=True))
+        manifest = json.loads((self.dist / "latest.json").read_text())
+        base = "https://github.com/owner/rcY/releases/download/v1.4.0/rcY-v1.4.0-"
+        self.assertEqual(manifest["urls"], [base + "windows-x64.exe"])
+        self.assertEqual(manifest["android"]["urls"], [base + "android-arm64.apk"])
+
+    def test_single_platform_update_urls_keep_the_release_tag(self):
+        self.set_version("0.2.0-rc.1")
+        for platform, suffix in (("pc", "windows-x64.exe"), ("android", "android-arm64.apk")):
+            with self.subTest(platform=platform):
+                tag = f"{platform}-v{self.version}"
+                self.check_bundle(self.make_bundle(tag, 200001, sign=True))
+                name = f"rcY-v{self.version}-{suffix}"
+                manifest = json.loads((self.dist / "latest.json").read_text())
+                entry = manifest["android"] if platform == "android" else manifest
+                self.assertEqual(entry["urls"], [f"https://github.com/owner/rcY/releases/download/{tag}/{name}"])
+                self.assertEqual(entry["sha256"], hashlib.sha256((self.dist / name).read_bytes()).hexdigest())
+                self.assertEqual({p.name for p in self.dist.iterdir()}, {name, "latest.json", "SHA256SUMS"})
+                self.dist.rename(self.root / platform)
+                self.builds.mkdir()
+
+    def test_windows_without_update_key(self):
+        self.check_bundle(self.make_bundle(f"pc-v{self.version}"))
+        self.assertEqual({p.name for p in self.dist.iterdir()}, {f"rcY-v{self.version}-windows-x64.exe", "SHA256SUMS"})
+
+    def test_candidate_and_stable_downloads_can_share_a_directory(self):
+        downloads = self.root / "downloads"
+        downloads.mkdir()
+        for version, code in (("0.2.0-rc.1", 200001), ("0.2.0", 200099)):
+            self.set_version(version)
+            self.check_bundle(self.make_bundle(f"v{version}", code, target="all"))
+            for asset in self.dist.glob("rcY-*"):
+                self.assertFalse((downloads / asset.name).exists(), asset.name)
+                asset.rename(downloads / asset.name)
+            self.dist.rename(self.root / version)
+            self.builds.mkdir()
+        self.assertEqual(len(list(downloads.iterdir())), 22)
 
     def test_rcy_renumbering_preserves_upgrade_order(self):
         shutil.copy(HERE.parents[1] / "apps/rc-android/gradle.properties", self.properties)
         self.set_version("0.1.1")
-        self.check_bundle(self.make_android_bundle("v0.1.1", 100500199))
+        self.check_bundle(self.make_bundle("v0.1.1", 100500199))
         script = HERE.parents[1] / "apps/remote-control/macos/bundle-info.sh"
         info = plistlib.loads(subprocess.check_output(["bash", script, self.version]))
         self.assertEqual(info["CFBundleShortVersionString"], self.version)
@@ -197,15 +298,38 @@ class ReleaseTests(unittest.TestCase):
         for invalid in ("1.4.0-rc.0", "1.4.0-rc.256", "1.4.0&", "1.4.0-rc.X"):
             self.assertNotEqual(subprocess.run(["bash", script, invalid], capture_output=True).returncode, 0)
 
+    def test_macos_archive_keeps_versioned_parent_and_stable_identity(self):
+        info = HERE.parents[1] / "apps/remote-control/macos/bundle-info.sh"
+        for arch in ("arm64", "x86_64"):
+            contents = self.root / f"target/macos-{arch}/Remote Control.app/Contents"
+            (contents / "MacOS").mkdir(parents=True)
+            (contents / "MacOS/remote-control").write_bytes(b"fixture")
+            (contents / "Info.plist").write_bytes(subprocess.check_output(["bash", info, self.version]))
+            # Exercise the archive step with stand-ins for macOS-only tools.
+            self.execute(CLIENT["macos"], "Archive versioned macOS app", ARCH=arch, VERSION=self.version,
+                         prefix="""codesign() { test -s "$4/Contents/MacOS/remote-control"; }
+ditto() {
+    [[ "$1 $2 $3" == "-c -k --keepParent" ]]
+    python3 -m zipfile -c "$5" "$4"
+}
+""")
+            with zipfile.ZipFile(self.root / f"dist/remote-control-macos-{arch}.zip") as archive:
+                root = f"rcY-v{self.version}.app/Contents/"
+                plist = plistlib.loads(archive.read(root + "Info.plist"))
+                self.assertEqual(plist["CFBundleIdentifier"], "com.rc.remote-control")
+                self.assertEqual(plist["CFBundleExecutable"], "remote-control")
+                self.assertEqual(archive.read(root + "MacOS/remote-control"), b"fixture")
+
     def test_all_platform_assets(self):
-        env = self.make_android_bundle("", 100400001)
-        env.update(MACOS_INTEL="true", LINUX="true", IOS="true")
-        for name in ("remote-control-macos-x86_64.zip", "remote-control-ios-unsigned.ipa"):
-            (self.dist / name).write_bytes(b"fixture")
+        self.check_bundle(self.make_bundle(f"v{self.version}", 100400001, target="all"))
+        suffixes = {"windows-x64.exe", "android-arm64.apk", "macos-arm64.zip", "macos-x64.zip", "ios-arm64-unsigned.ipa"}
         for arch in ("amd64", "arm64"):
-            for kind, suffix in (("headless", ".tar.gz"), ("desktop", ".deb"), ("desktop", "-legacy.deb")):
-                (self.dist / f"remote-control-{kind}_{self.version}_{arch}{suffix}").write_bytes(b"fixture")
-        self.check_bundle(env)
+            for package in ("headless.tar.gz", "desktop.deb", "desktop-legacy.deb"):
+                suffixes.add(f"linux-{arch}-{package}")
+        expected = {f"rcY-v{self.version}-{suffix}" for suffix in suffixes} | {"latest.json"}
+        sums = (self.dist / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual({line.split("  ")[1] for line in sums}, expected)
+        self.assertEqual({p.name for p in self.dist.iterdir()}, expected | {"SHA256SUMS"})
         self.execute(CLIENT["prepare"], "Prepare release notes", VERSION=self.version)
         self.assertIn("iOS", (self.root / "release-notes.md").read_text())
         self.execute(CLIENT["publish"], "Verify prepared release")
@@ -244,12 +368,20 @@ echo "package: name='com.rc.android' versionCode='100400001'"
         self.assertEqual(self.outputs(), {"apk_code": "100400001", "apk_sha256": hashlib.sha256(b"signed").hexdigest()})
         self.assertEqual(list(self.root.glob("rcy.*")), [])
 
-    def test_wrong_or_missing_signing_outputs_and_incomplete_bundle(self):
-        env = self.make_android_bundle("", 100400001)
+    def test_wrong_or_missing_signing_outputs(self):
+        env = self.make_bundle("", 100400001)
         for bad in ({"APK_CODE": "100400099"}, {"APK_SHA256": ""}, {"APK_SHA256": "a" * 64}):
             self.check_bundle({**env, **bad}, fail=True)
-        (self.dist / "remote-control-macos-arm64.zip").unlink()
-        self.check_bundle(env, fail=True)
+
+    def test_reject_incomplete_bundle(self):
+        for name in ("remote-control.exe", "remote-control.apk"):
+            (self.builds / name).write_bytes(b"fixture")
+        self.stage(self.plan(), fail=True)
+
+    def test_reject_unsigned_apk_in_downloads(self):
+        for name in ("remote-control.apk", "remote-control-unsigned.apk"):
+            (self.builds / name).write_bytes(b"fixture")
+        self.stage(self.plan(target="android"), fail=True)
 
     def test_relay_is_independent(self):
         self.assertEqual(RELAY["on"]["push"]["tags"], ["relay-v*"])
@@ -260,6 +392,8 @@ echo "package: name='com.rc.android' versionCode='100400001'"
         self.execute(jobs["plan"], "detect", TAG="")
         self.assertEqual(self.outputs()["tag"], "")
         (self.root / "tmp/digests").mkdir(parents=True)
+        bins = self.root / "tmp/bins"
+        bins.mkdir()
         for version in ("1.4.0-rc.1", "1.4.0"):
             self.set_version(version)
             tag = "relay-v" + version
@@ -270,10 +404,18 @@ echo "package: name='com.rc.android' versionCode='100400001'"
                                 prefix='docker() { echo "$@"; }\n', TAG=tag, IMAGE="registry/relay")
             self.assertIn(f"--tag registry/relay:{version}", args)
             self.assertEqual("registry/relay:latest" in args, "-rc." not in version)
+            for arch in ("amd64", "arm64"):
+                (bins / f"rc-relay-linux-{arch}.tar.gz").write_bytes(arch.encode())
             args = self.execute(jobs["merge"], "Attach Linux binaries to GitHub Release",
                                 prefix='gh() { if [[ $2 == view ]]; then return 1; fi; echo "$@"; }\n',
                                 TAG=tag, GITHUB_SHA="abc")
             self.assertIn(f"release create {tag}", args)
+            self.assertIn("SHA256SUMS", args)
+            sums = (bins / "SHA256SUMS").read_text()
+            for arch in ("amd64", "arm64"):
+                name = f"rc-relay-v{version}-linux-{arch}.tar.gz"
+                self.assertIn(name, args)
+                self.assertIn(f"{hashlib.sha256(arch.encode()).hexdigest()}  {name}", sums)
             self.assertIn("--latest=false", args)
             self.assertEqual("--prerelease" in args, "-rc." in version)
 

@@ -9,6 +9,8 @@ Private relay server for Remote Control, forwarding end-to-end encrypted traffic
 
 ---
 
+Linux users can download an amd64 or arm64 archive such as `rc-relay-v0.2.0-linux-amd64.tar.gz` from a `relay-v*` release on [GitHub](https://github.com/YChen0317/rcY/releases). Verify it against the same release’s `SHA256SUMS` and extract `rc-relay`.
+
 ## Docker Deployment
 
 From the repository root on a Linux Docker host, start the relay with the [Compose file](deploy/docker-compose.yml). For a dynamic IP address see the [home relay guide](../../docs/guides/home-relay.en.md).

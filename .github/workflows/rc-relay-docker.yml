@@ -174,15 +174,24 @@ jobs:
           docker buildx imagetools create "${tags[@]}" "${sources[@]}"
 
       - name: Attach Linux binaries to GitHub Release
+        working-directory: /tmp/bins
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          archives=()
+          for arch in amd64 arm64; do
+            name="rc-relay-${TAG#relay-}-linux-$arch.tar.gz"
+            mv "rc-relay-linux-$arch.tar.gz" "$name"
+            archives+=("$name")
+          done
+          sha256sum -- "${archives[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
           extra=()
           if [[ "$TAG" == *-rc.* ]]; then extra+=(--prerelease); fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" /tmp/bins/rc-relay-linux-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" "${archives[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" /tmp/bins/rc-relay-linux-*.tar.gz \
+            gh release create "$TAG" "${archives[@]}" SHA256SUMS \
               --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false "${extra[@]}" \
               --title "$TAG" \
               --notes "Self-hosted relay binary (Linux amd64/arm64) + Docker image ($IMAGE:${TAG#relay-v})."

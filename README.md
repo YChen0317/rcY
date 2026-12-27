@@ -30,15 +30,19 @@ Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远
 
 ## 快速上手
 
+**Windows 10 / 11 x64** 可选两种下载。带 `-windows-x64-setup.exe` 后缀的是安装版，需要管理员权限，从开始菜单打开 rcY。运行新版安装包即可覆盖升级。下表 Windows 一行适用于便携版。两种版本都在设置中单独启用后台服务。详见[安装和卸载](docs/RCY_MOD_GUIDE.md#windows-安裝版)。
+
 在[更新记录](CHANGELOG.md)中核对版本和功能。其他平台可按[开发指南](docs/DEVELOPMENT.md)构建。
+
+从下次发布起，下载文件名包含完整版本号，候选版也保留 `-rc.1` 等后缀。下表以 `v0.2.0` 为例，`v0.1.2` 等已发布版本沿用原文件名。先按同一版本的 `SHA256SUMS` 核对下载文件，再安装。升级时保留原安装目录和文件名。
 
 | 设备 | 安装与用途 |
 | --- | --- |
-| Windows 10 / 11 x64 | 运行 `remote-control.exe`。控制管理员窗口、UAC 或登录界面需要在设置中安装后台服务。锁屏控制仅对「我的设备」开放 |
-| [macOS 13+](docs/guides/macos.md)（测试版） | 选择 `arm64` 或 `x86_64` 包，拖入「应用程序」。作为被控端需授权录屏和辅助功能，登录后可在菜单栏常驻 |
-| [Linux](apps/remote-control/src/linux/PACKAGING.md)（测试版） | amd64 / arm64。`desktop` 支持 X11 和 Wayland，`desktop-legacy` 面向较旧的 X11 系统，`headless` 提供终端和文件传输 |
-| [Android 10+](docs/guides/android.md) | arm64 设备安装 `remote-control.apk`。支持导播台、触控板、直触、外接键鼠、虚拟手柄和键位布局 |
-| [iOS / iPadOS 16+](docs/guides/ios.md)（测试版） | 获取未签名 IPA 后自行签名安装。支持画中画、Apple Pencil 和 iPad 外接键鼠 |
+| Windows 10 / 11 x64 | 下载 `rcY-v0.2.0-windows-x64.exe`。先复制到固定目录，命名为 `remote-control.exe`，从这里启动后再设置开机自启或安装服务。控制管理员窗口、UAC 或登录界面需要在设置中安装后台服务。锁屏控制仅对「我的设备」开放 |
+| [macOS 13+](docs/guides/macos.md)（测试版） | Apple 芯片选 `rcY-v0.2.0-macos-arm64.zip`，Intel 选 `macos-x64` 包。解压后把 `rcY-v0.2.0.app` 改名为 `Remote Control.app`，拖入「应用程序」再启动。作为被控端需授权录屏和辅助功能，登录后可在菜单栏常驻 |
+| [Linux](apps/remote-control/src/linux/PACKAGING.md)（测试版） | 选 `amd64` 或 `arm64` 包，如 `rcY-v0.2.0-linux-amd64-desktop.deb`。`desktop` 支持 X11 和 Wayland，`desktop-legacy` 面向较旧的 X11 系统，`headless` 提供终端和文件传输 |
+| [Android 10+](docs/guides/android.md) | arm64 设备安装 `rcY-v0.2.0-android-arm64.apk`。支持导播台、触控板、直触、外接键鼠、虚拟手柄和键位布局 |
+| [iOS / iPadOS 16+](docs/guides/ios.md)（测试版） | 下载 `rcY-v0.2.0-ios-arm64-unsigned.ipa` 后自行签名安装。支持画中画、Apple Pencil 和 iPad 外接键鼠 |
 
 1. 在被控电脑打开大厅。同一局域网内，在主控端找到电脑并点「控制」。跨网络可复制 `rc1…` 连接码，主控端粘贴或扫码。
 2. 在被控端核对请求并同意。只给自己信任的设备开启免确认。手机和平板仅作主控。
