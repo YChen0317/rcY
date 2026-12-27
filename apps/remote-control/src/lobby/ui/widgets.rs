@@ -778,12 +778,8 @@ pub(super) fn section_head_with(ui: &mut egui::Ui, title: &str, note: Option<&st
     let cy = top.y + line / 2.0;
     let p = ui.painter();
     let g = p.layout_no_wrap(title.to_string(), font(13.0), c.text);
-    let tw = g.size().x;
-    p.galley(pos2(top.x + 6.0, cy - g.size().y / 2.0), g, c.text);
-    if let Some(n) = note {
-        let g = p.layout_no_wrap(n.to_string(), font(12.0), c.text3);
-        p.galley(pos2(top.x + 6.0 + tw + 8.0, cy - g.size().y / 2.0), g, c.text3);
-    }
+    let note = note.map(|n| p.layout_no_wrap(n.to_string(), font(12.0), c.text3));
+    wallpaper::heading(ui, pos2(top.x + 6.0, cy), g, note);
     let gap = (9.0 - ui.spacing().item_spacing.y).max(0.0);
     ui.allocate_exact_size(vec2(w, line + gap), Sense::hover());
 }
@@ -837,7 +833,7 @@ pub(super) fn group_highlighted(ui: &mut egui::Ui, hi: f32, add: impl FnOnce(&mu
     if hi > 0.0 {
         shapes.push(w_shadow(rect, rad, WShadow::outer(0.0, 0.0, 30.0, 0.0, w_accent_glow()).alpha(hi)));
     }
-    shapes.push(egui::Shape::rect_filled(rect, rad, c.card));
+    shapes.push(egui::Shape::rect_filled(rect, rad, wallpaper::card_fill(ui, c.card)));
     for (row, t) in rows {
         let row = row.intersect(rect);
         if !row.is_positive() || t <= 0.0 {
@@ -920,13 +916,8 @@ pub(super) fn set_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, 
     let end = if acts.min_rect().width() > 0.0 { acts.min_rect().left() - 8.0 } else { row.right() };
     let p = ui.painter();
     let t = p.layout_no_wrap(title.to_string(), font(13.0), c.text);
-    let tw = t.size().x;
-    p.galley(pos2(row.left(), row.center().y - t.size().y / 2.0), t, c.text);
-    if let Some(n) = note {
-        let x = row.left() + tw + 8.0;
-        let g = one_line(ui, n, font(12.0), c.text3, end - x);
-        ui.painter().galley(pos2(x, row.center().y - g.size().y / 2.0), g, c.text3);
-    }
+    let note = note.map(|n| one_line(ui, n, font(12.0), c.text3, end - row.left() - t.size().x - 8.0));
+    wallpaper::heading(ui, row.left_center(), t, note);
 }
 
 /// A subtle external link placed on the right edge of a settings section header.
@@ -957,7 +948,7 @@ pub(super) fn set_title(ui: &mut egui::Ui, title: &str) {
     let c = pal();
     let g = ui.painter().layout_no_wrap(title.to_string(), bold(22.0), c.text);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0 + 14.0), Sense::hover());
-    ui.painter().galley(pos2(rect.left(), rect.top() + (28.0 - g.size().y) / 2.0), g, c.text);
+    wallpaper::heading(ui, rect.left_top() + vec2(0.0, 14.0), g, None);
 }
 
 /// A text field (`input.field`): the field fill with a 1px line inside;
@@ -1133,7 +1124,7 @@ impl<'a> Item<'a> {
         let right_w = self.right_width;
         let used: f32 = ui.ctx().data(|d| d.get_temp(id.with("right"))).unwrap_or(right_w);
         let w = ui.available_width();
-        let text_w = (w - TEXT_X - RIGHT - used - 14.0).max(160.0);
+        let text_w = (w - TEXT_X - RIGHT - used - 14.0).max(96.0);
         let title_line = if self.title_font.family == FontFamily::Monospace { 18.9 } else { 20.3 };
         let title = set_text(ui, self.title, self.title_font, c.text, title_line, text_w);
         let title_w = title.size().x;

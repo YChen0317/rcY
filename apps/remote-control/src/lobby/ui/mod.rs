@@ -61,6 +61,7 @@ mod remote_admin;
 #[cfg(win_mac_desktop)]
 mod rcy_panel;
 mod settings;
+mod wallpaper;
 mod widgets;
 
 use self::{
@@ -340,6 +341,7 @@ pub struct App {
     blur_my_shell: plugins::BlurMyShellUi,
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
+    wallpaper: wallpaper::Wallpaper,
     pub(super) hosting_active: bool,
     file_picker: Option<(Option<EndpointId>, card_files::PickResult)>,
     file_jobs: std::collections::HashMap<EndpointId, Vec<TransferSnapshot>>,
@@ -381,6 +383,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             rcy_panel::report_desktop(&b);
             App {
                 hwnd,
+                wallpaper: wallpaper::Wallpaper::new(b.profile_key()),
                 b,
                 pending: Pending::default(),
                 page: Page::Devices,
@@ -529,12 +532,14 @@ impl host::LobbyApp for App {
     }
 
     fn bg_ambient(&self) -> host::BgAmbient {
-        window_background(|| !self.hosting_active && self.b.sessions().is_empty())
+        window_background(|| !self.wallpaper.visible() && !self.hosting_active && self.b.sessions().is_empty())
     }
 
     fn on_close(&mut self, ctx: &egui::Context) {
         self.cancel_hotkey_recording();
         if super::backend::PREVIEW {
+            self.flush_theme_save();
+            self.b.drain_actions();
             std::process::exit(0);
         }
         self.hide_to_tray(ctx);
@@ -754,11 +759,15 @@ impl host::LobbyApp for App {
             self.qr = None;
         }
 
+        if let Err(msg) = self.wallpaper.update(&ctx) {
+            self.toast(Tone::Err, msg);
+        }
+        self.wallpaper.paint(ui);
         egui::Panel::top("chrome-title")
             .resizable(false)
             .show_separator_line(false)
             .exact_size(host::CAPTION_H)
-            .frame(Frame::NONE)
+            .frame(if self.wallpaper.visible() { Frame::NONE.fill(pal().solid.gamma_multiply(0.78)) } else { Frame::NONE })
             .show(ui, chrome_titlebar);
         egui::Panel::left("me")
             .resizable(false)
@@ -827,6 +836,9 @@ impl host::LobbyApp for App {
             .response
             .rect;
         self.qr_popover(&ctx, &snap);
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.wallpaper.flush(&self.b);
+        }
         self.toasts(&ctx, content);
         if self.text_send.is_none() && self.confirm.is_none() && self.remote_cfg.is_none() && self.qr.is_none() {
             card_files::text_card(&ctx, &mut self.incoming_text);
@@ -933,6 +945,7 @@ impl App {
     }
 
     fn flush_theme_save(&mut self) {
+        self.wallpaper.flush(&self.b);
         if let Some((axes, _)) = self.theme_save_due.take() {
             self.b.set_theme_axes(axes);
         }

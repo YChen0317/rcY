@@ -721,6 +721,9 @@ impl App {
     pub(super) fn left(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         ui.spacing_mut().item_spacing.y = 0.0;
         let ctx = ui.ctx().clone();
+        if self.wallpaper.visible() {
+            ui.painter().rect_filled(ui.max_rect().expand2(vec2(5.0, 0.0)), 18.0, pal().solid.gamma_multiply(0.62));
+        }
         // This computer (`.me`): a click goes to its name in Settings.
         let (rect, me) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
         me.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("修改本机设备名称", "Change this device's name")));

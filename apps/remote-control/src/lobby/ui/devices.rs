@@ -1030,7 +1030,7 @@ impl App {
         let head_label = self.active_group.as_deref().unwrap_or(tr("设备", "Devices"));
         let title = dev_text(ui, head_label, 22.0, true, c.text);
         let title_w = title.size().x;
-        ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
+        wallpaper::heading(ui, row.left_center(), title, None);
 
         let generating = self.pending.keys.contains("code");
         let enabled = !snap.me.is_empty() && !generating;
@@ -1902,6 +1902,7 @@ impl App {
             dev_shadow(&p, rect, DEV_RADIUS, 0.0, 18.0, -4.0, c.green);
         }
         let base = if ctl { c.green_tint } else { c.card.lerp_to_gamma(c.fill_hover, bg_t) };
+        let base = wallpaper::card_fill(ui, base);
         if asked || pointer.is_some() {
             let wave_span = (rect.width() * 0.44).max(1.0);
             let cy_card = rect.center().y;

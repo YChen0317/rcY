@@ -441,8 +441,13 @@ impl App {
                         b.set_language(prefs[i]);
                     }
                 });
+        });
+        ui.add_space(22.0);
+        set_head(ui, tr("外观", "Appearance"), None);
+        group(ui, |ui| {
             let cur_theme = theme::pref();
             Item::new(Lead::Icon(ic::THEME), tr("主题", "Theme"))
+                .first(true)
                 .desc(tr(
                     "界面外观（默认跟随系统主题）",
                     "Interface appearance (Auto follows system theme)",
@@ -496,7 +501,7 @@ impl App {
                     }
                 });
             if *theme_diy_open
-                && let Some(action) = theme_diy_drawer(ui, cur_axes, !show_trans_row)
+                && let Some(action) = theme_diy_drawer(ui, cur_axes, self.wallpaper.visible())
             {
                 match action {
                     ThemeDiyAction::Drag(next) => {
@@ -520,6 +525,7 @@ impl App {
                     }
                 }
             }
+            self.wallpaper.controls(ui);
             if show_trans_row {
                 Item::new(Lead::Icon(ic::INFO), tr("透明效果未开启", "Transparency Effects Off"))
                     .desc(tr(

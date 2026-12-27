@@ -765,7 +765,7 @@ pub(super) fn random_theme_axes(prev: theme::ThemeAxes) -> theme::ThemeAxes {
     theme::ThemeAxes { hue, harmony, vivid, angle, motion, style }
 }
 
-pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_last: bool) -> Option<ThemeDiyAction> {
+pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, wallpaper: bool) -> Option<ThemeDiyAction> {
     let c = pal();
     let light = theme::light();
     let d = theme::derive_theme(axes, light);
@@ -960,7 +960,9 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
                     p.circle_filled(ctr, 4.5, col);
                     p.circle_stroke(ctr, 4.5, Stroke::new(0.8, c.stroke));
                 }
-                let perf_hint = if !d.tinted {
+                let perf_hint = if wallpaper {
+                    tr("使用壁纸时暂停流光", "Motion paused with wallpaper")
+                } else if !d.tinted {
                     tr("纯净中性 · 零额外绘制", "Neutral · zero ambient overhead")
                 } else if axes.motion == 0 {
                     tr("静态柔光 · 仅界面变动时绘制", "Static wash · zero idle ticks")
@@ -991,9 +993,7 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
 
     let rect = frame_resp.rect;
     let bg = if light { rgba(0x000000, 0.025) } else { rgba(0x000000, 0.16) };
-    let btm = if is_last { SET_RADIUS as u8 } else { 0 };
-    let corners = CornerRadius { nw: 0, ne: 0, sw: btm, se: btm };
-    let mut shapes = vec![egui::Shape::rect_filled(rect, corners, bg)];
+    let mut shapes = vec![egui::Shape::rect_filled(rect, 0.0, bg)];
     shapes.push(egui::Shape::hline(rect.x_range(), rect.top(), Stroke::new(1.0, c.sep)));
     ui.painter().set(under, egui::Shape::Vec(shapes));
     action

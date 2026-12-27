@@ -1631,7 +1631,7 @@ impl Backend {
 
     /// At process exit give earlier writes (theme, undoable removals) a
     /// bounded chance to finish. Hiding to the tray never waits on the queue.
-    fn drain_actions(&self) {
+    pub(super) fn drain_actions(&self) {
         let (tx, rx) = mpsc::channel();
         if self.enqueue(move |_| { let _ = tx.send(()); }) {
             let _ = rx.recv_timeout(Duration::from_secs(1));
@@ -1827,6 +1827,14 @@ impl Backend {
     }
 
     pub(super) fn profile_key(&self) -> &Path { &self.sh.key }
+
+    pub(super) fn save_wallpaper(&self, path: PathBuf, data: Vec<u8>) {
+        self.enqueue(move |b| {
+            if crate::store::write_atomic(&path, &data).is_err() {
+                b.sh.note(Tone::Err, crate::i18n::tr("壁纸设置保存失败", "Could not save wallpaper settings"));
+            }
+        });
+    }
 
     #[cfg(win_mac_desktop)]
     pub(super) fn scene_query(&self) -> crate::term::client::NodeQuery {
