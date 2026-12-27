@@ -41,7 +41,8 @@ function Invoke-Program([string]$Path, [string[]]$Arguments, [int]$ExpectedExit 
 function Install-PackageUnderTest($Package, $ExpectedVersion) {
     $null = Invoke-Program $Package $silent
     $entry = Get-ItemProperty -LiteralPath $arp
-    if ($entry.DisplayName -notlike 'rcY*' -or $entry.DisplayVersion -ne $ExpectedVersion) {
+    if ($entry.DisplayName -ne 'rcY' -or $entry.DisplayVersion -ne $ExpectedVersion -or
+        $entry.InstallLocation.TrimEnd('\') -ne $dir) {
         throw "Unexpected Apps entry $($entry.DisplayName) $($entry.DisplayVersion)"
     }
     if (!(Test-Path -LiteralPath $link)) { throw 'Missing Start menu shortcut' }
@@ -126,6 +127,26 @@ try {
     Stop-Service remote-control
     Install-PackageUnderTest $Setup $version
     if ((Get-RcService).State -ne 'Stopped') { throw 'Setup started a stopped service' }
+    Write-Host 'Recover an in-app update after the EXE swap, then reject a redundant update'
+    Set-ItemProperty -LiteralPath $arp -Name DisplayVersion -Value '0.0.0'
+    Copy-Item -LiteralPath $exe -Destination "$exe.old"
+    Add-Content -LiteralPath "$exe.old" -AsByteStream -Value ([byte]0)
+    $retired = (Get-FileHash "$exe.old").Hash.ToLowerInvariant()
+    $current = (Get-FileHash $exe).Hash.ToLowerInvariant()
+    $journal = "$env:APPDATA\update-state.json"
+    @{
+        old_sha256 = $retired
+        new_sha256 = $current
+        old_version = '0.0.0'
+        expected_version = $version
+        service = $false
+    } | ConvertTo-Json | Set-Content -LiteralPath $journal -Encoding utf8NoBOM
+    $null = Invoke-Program $exe @('apply-update', '--target', $exe, '--staged', $Binary,
+        '--expected-version', $version, '--expected-sha256', $current, '--state-dir', $env:APPDATA) 1
+    $entry = Get-ItemProperty -LiteralPath $arp
+    if ((Test-Path $journal) -or $entry.DisplayVersion -ne $version -or $entry.rcYPreviousSHA256 -ne $retired) {
+        throw 'Updater did not refresh the installed Apps entry'
+    }
     Start-Service remote-control
     if ((Get-RcService).State -ne 'Running') { throw 'Service could not restart' }
 
@@ -137,6 +158,7 @@ try {
     Remove-PackageUnderTest
     if (Get-RcService) { throw 'Installed service left behind' }
     if (Test-Path -LiteralPath $updateLock) { throw 'Stale update lock' }
+    if (Test-Path -LiteralPath "$exe.old") { throw 'Stale retired executable' }
     if (Get-ItemProperty $run -Name remote-control -ErrorAction SilentlyContinue) { throw 'Stale logon entry' }
     if ((Get-Content "$dir\keep.txt") -ne 'external file' -or (Get-ProfileDigest) -ne $before) {
         throw 'Uninstall changed user files'
@@ -150,9 +172,12 @@ try {
     if ($portable.State -ne 'Running') { throw 'Portable service failed to start' }
     Install-PackageUnderTest $Setup $version
     Set-Content -LiteralPath $updateLock 'external file'
+    Set-Content -LiteralPath "$exe.old.1" 'external backup'
+    New-ItemProperty -LiteralPath $arp -Name rcYPreviousSHA256 -Value $retired | Out-Null
     Remove-PackageUnderTest
     if ((Get-Content -LiteralPath $updateLock) -ne 'external file') { throw 'Removed unrelated file' }
-    Remove-Item -LiteralPath $updateLock
+    if ((Get-Content -LiteralPath "$exe.old.1") -ne 'external backup') { throw 'Removed unrelated backup' }
+    Remove-Item -LiteralPath $updateLock, "$exe.old.1"
     $remaining = Get-RcService
     if ($remaining.State -ne 'Running' -or $remaining.ProcessId -ne $portable.ProcessId -or
         $remaining.PathName -ne $portable.PathName) { throw 'Setup or uninstall changed the portable service' }

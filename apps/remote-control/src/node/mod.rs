@@ -251,6 +251,9 @@ struct St {
     browser: Option<(Instant, EndpointId)>,
     /// Admitted terminal streams, excluding pooled connections and idle LINGER.
     active_terms: usize,
+    /// Briefly fence new admissions after the lobby has verified an update.
+    #[cfg(win_mac_desktop)]
+    install_owner: Option<String>,
     /// Service mode: when the lobby last asked for a snapshot.
     lobby_seen: Option<Instant>,
     lobby_window: Option<String>,

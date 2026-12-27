@@ -1531,8 +1531,8 @@ fn agent_cli_v2_pooled_multistream_e2e() {
         let id = sink.id();
         sh.st.lock().unwrap().store.add(id).addrs = sink.bound_sockets();
         let open = term::Open::basic(term::What::Exec, String::new(), String::new());
-        let a = term_lease(sh, id, &open);
-        let b = term_lease(sh, id, &open);
+        let a = term_lease(sh, id, &open).unwrap();
+        let b = term_lease(sh, id, &open).unwrap();
         let (s1, s2, incoming) = tokio::join!(open_pooled_term_stream(sh, id, &a), open_pooled_term_stream(sh, id, &b),
             async { sink.accept().await.unwrap().await.unwrap() });
         let (mut s1, mut s2) = (s1.unwrap(), s2.unwrap());

@@ -124,8 +124,8 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
+            release:: update:: rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
@@ -340,8 +340,8 @@ jobs:
           test "$(uname -m)" = arm64
           cargo test --locked --target aarch64-apple-darwin -p rc-ident -p rc-proto -p rc-stream
           cargo test --locked --target aarch64-apple-darwin -p remote-control --bin remote-control -- \
-            release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
+            release:: update:: rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \

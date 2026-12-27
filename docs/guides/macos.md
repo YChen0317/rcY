@@ -69,6 +69,14 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 - 从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 选择对应架构的压缩包。以 `v0.2.0` 为例，Apple 芯片选 `rcY-v0.2.0-macos-arm64.zip`，Intel 选 `rcY-v0.2.0-macos-x64.zip`。当前发布包采用临时签名，未经 Apple 公证。
 - 用同一版本的 `SHA256SUMS` 核对 ZIP。解压后将 `rcY-v0.2.0.app` 改名为 `Remote Control.app` 并拖到「应用程序」，再按需启用登录时自动启动。登录项会记录这个路径，升级时退出旧版并按原路径和名称替换。
 
+## 软件更新
+
+从 `Remote Control.app` 打开「设置 → 软件更新」。默认的 Stable 通道只检查正式版。Pre-release 通道也会检查预发布版，按版本号选择适合当前架构的最新包。切回 Stable 后，等到有更高的正式版再更新。启动和切换通道时会自动检查，也能手动检查、查看更新说明或选择稍后提醒。
+
+选择「立即更新」或开启自动更新后，rcY 会核对压缩包大小、SHA-256、应用标识、版本、可执行文件架构及代码签名。远程会话和文件传输结束后，rcY 才会替换并重新打开整个应用。系统拒绝启动请求时，rcY 会换回原来的应用。
+
+如果访达打开并选中了新版 `Remote Control.app`，请退出 rcY，将选中的应用拖入「应用程序」，按系统提示授权并重新打开。临时签名会随版本变化，更新后请检查[录屏和辅助功能权限](#权限被控必需)。
+
 ## 构建与打包
 
 调试构建（日常开发默认）：
@@ -143,7 +151,6 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 - 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
 - HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
 - Agent 的 `shot` 与 `ui`（Windows UI Automation）在 Mac 被控端暂未支持。
-- [Mac 版没有自动更新清单](../../apps/remote-control/src/release.rs)。请从 rcY Releases 手动更新。
 
 ## 开发与验收
 

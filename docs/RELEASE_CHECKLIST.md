@@ -18,7 +18,8 @@
 - [ ] macOS ARM64 的 `rcY-v0.2.0-rc.1-macos-arm64.zip` 使用临时签名且未公证。解压后执行 `codesign --verify --deep --strict rcY-v0.2.0-rc.1.app`。安装到 `/Applications/Remote Control.app`，验证首次授权、重新启动、登录项路径及权限被撤回的提示。
 - [ ] 检查 macOS 的 `Contents/Info.plist`。`CFBundleIdentifier` 为 `com.rc.remote-control`，`CFBundleExecutable` 为 `remote-control`。上述示例中，`CFBundleShortVersionString` 为 `0.2.0`，`RCYFullVersion` 与命令行均为 `0.2.0-rc.1`，`CFBundleVersion` 为 `2.2.0fc1`。
 - [ ] 用 Android SDK 的 `apksigner verify --print-certs rcY-v0.2.0-rc.1-android-arm64.apk` 对照工作流固定的 SHA-256 指纹。用 `aapt dump badging rcY-v0.2.0-rc.1-android-arm64.apk` 核对包名 `com.rc.android`、版本、版本码和 ARM64。将 APK 大小、哈希、版本码与 `latest.json` 逐一比对。演练时下载链接指向将来的标签，尚不可用。
-- [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，桌面用户手动升级。
+- [ ] 全新安装、从旧版同签名覆盖升级、不同签名拒绝覆盖均符合预期。用备用设备或独立用户隔离不同签名的安装。桌面更新密钥缺失时清单不应含 Windows 条目，命令行和远程更新保持禁用。
+- [ ] 在旧版「软件更新」中检查 Stable 和 Pre-release 的版本顺序、系统和架构、说明与稍后提醒。切回 Stable 不降级。核对 GitHub 资产摘要与 `SHA256SUMS`，验证损坏包被拒绝且可重试。开启自动更新，在会话和传输结束后验证授权、安装和重启。iOS 验证导出、重签和侧载。
 
 ## 3. 必测故障和兼容性
 

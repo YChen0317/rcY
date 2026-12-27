@@ -57,13 +57,16 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,6 +112,8 @@ import com.rc.android.model.OwnRelay
 import com.rc.android.model.ThemeMode
 import com.rc.android.state.EASYTIER_PUBLIC_PEERS
 import com.rc.android.state.UnlockVaultMeta
+import com.rc.android.update.AppUpdater
+import com.rc.android.update.UpdateChannel
 import com.rc.android.update.UpdatePhase
 import kotlinx.coroutines.delay
 
@@ -156,13 +161,7 @@ fun SettingsScreen(
     networkCheck: NetworkCheckPhase,
     onRunNetworkCheck: () -> Unit,
     onCopyNetworkReport: () -> Unit,
-    version: String,
-    update: UpdatePhase,
-    onCheckUpdate: () -> Unit,
-    onUpdateNow: () -> Unit,
-    onCancelUpdate: () -> Unit,
-    onRetryUpdate: () -> Unit,
-    onInstall: () -> Unit,
+    updater: AppUpdater,
     onOpenReleaseNotes: () -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -276,18 +275,7 @@ fun SettingsScreen(
                         )
                     }
 
-                    SettingsSection(s.secAbout) {
-                        AboutRow(
-                            version = version,
-                            phase = update,
-                            onCheck = onCheckUpdate,
-                            onUpdateNow = onUpdateNow,
-                            onCancel = onCancelUpdate,
-                            onRetry = onRetryUpdate,
-                            onInstall = onInstall,
-                            onOpenReleaseNotes = onOpenReleaseNotes,
-                        )
-                    }
+                    SoftwareUpdate(updater, isCompact, onOpenReleaseNotes)
                 }
             }
         }
@@ -1712,93 +1700,123 @@ private fun PluginInputRow(
 }
 
 @Composable
-private fun AboutRow(
-    version: String,
-    phase: UpdatePhase,
-    onCheck: () -> Unit,
-    onUpdateNow: () -> Unit,
-    onCancel: () -> Unit,
-    onRetry: () -> Unit,
-    onInstall: () -> Unit,
-    onOpenReleaseNotes: () -> Unit = {},
-) {
-    val c = RcThemeColors.current
+private fun SoftwareUpdate(updater: AppUpdater, compact: Boolean, onOpenReleaseNotes: () -> Unit) {
     val s = RcL10n.current
-    val subtitle = when (phase) {
-        UpdatePhase.Idle -> "v$version"
-        UpdatePhase.Checking -> s.updChecking
-        UpdatePhase.UpToDate -> s.updUpToDate
-        is UpdatePhase.Available -> {
-            val note = phase.m.notes.lineSequence().firstOrNull()?.trim().orEmpty()
-            if (note.isEmpty()) "${s.updFoundPrefix}${phase.m.version}" else "${s.updFoundPrefix}${phase.m.version} · $note"
-        }
-        is UpdatePhase.Downloading -> {
-            val mb = { b: Long -> "%.1f".format(b / 1e6) }
-            if (phase.total > 0) {
-                val pct = (phase.done * 100 / phase.total).coerceIn(0, 100)
-                if (s.isEn) {
-                    "${s.updDownloadingPrefix}${phase.m.version} · $pct% (${mb(phase.done)} / ${mb(phase.total)} MB)"
-                } else {
-                    "${s.updDownloadingPrefix}${phase.m.version} · $pct%（${mb(phase.done)} / ${mb(phase.total)} MB）"
-                }
-            } else {
-                if (s.isEn) {
-                    "${s.updDownloadingPrefix}${phase.m.version} (${mb(phase.done)} MB)…"
-                } else {
-                    "${s.updDownloadingPrefix}${phase.m.version}（${mb(phase.done)} MB）…"
-                }
-            }
-        }
-        is UpdatePhase.Ready -> "v${phase.m.version}${s.updReadySuffix}"
-        is UpdatePhase.Failed -> "${s.updFailedPrefix}${phase.message}"
-    }
+    val c = RcThemeColors.current
+    val settings by updater.settings.collectAsState()
+    val phase by updater.phase.collectAsState()
 
-    SettingsRow(
-        title = "Remote Control",
-        subtitle = subtitle,
-        subtitleColor = if (phase is UpdatePhase.Failed) c.redText else c.label2,
-        onClick = onOpenReleaseNotes,
-    ) {
-        when (phase) {
-            UpdatePhase.Idle -> LiquidRowPillButton(
-                text = s.updCheckBtn,
-                onClick = onCheck,
-            )
-            UpdatePhase.Checking -> LiquidRowPillButton(
-                text = s.updCheckingBtn,
-                enabled = false,
-                onClick = {},
-            )
-            UpdatePhase.UpToDate -> LiquidRowPillButton(
-                text = s.updRecheckBtn,
-                onClick = onCheck,
-            )
-            is UpdatePhase.Available -> LiquidRowPillButton(
-                text = s.updNowBtn,
-                style = PillButtonStyle.Primary,
-                onClick = onUpdateNow,
-            )
-            is UpdatePhase.Downloading -> if (phase.cancelling) {
-                LiquidRowPillButton(
-                    text = if (s.isEn) "Cancelling…" else "取消中…",
-                    enabled = false,
-                    onClick = {},
-                )
+    SettingsSection(s.secSoftwareUpdate) {
+        SegmentedSettingRow(
+            title = if (s.isEn) "Channel" else "通道",
+            options = listOf(UpdateChannel.Stable to "Stable", UpdateChannel.PreRelease to "Pre-release"),
+            selected = settings.channel,
+            compact = compact,
+            onSelect = updater::setChannel,
+        )
+        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+        SettingsRow(
+            title = if (s.isEn) "Automatic updates" else "自动更新",
+            subtitle = if (s.isEn) "Download on startup and ask to install when idle" else "启动时下载新版本，空闲时请求安装",
+        ) {
+            RcSwitch(checked = settings.automatic, darkOverlay = false, onCheckedChange = updater::setAutomatic)
+        }
+        HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+        val status = when (val p = phase) {
+            UpdatePhase.Idle -> s.updIdle
+            UpdatePhase.Checking -> s.updChecking
+            UpdatePhase.UpToDate -> s.updUpToDate
+            is UpdatePhase.Available -> if (p.snoozed) {
+                if (s.isEn) "Reminder scheduled" else "已设置稍后提醒"
+            } else "${s.updFoundPrefix}${p.m.version}"
+            is UpdatePhase.Downloading -> if (p.done == p.total) {
+                if (s.isEn) "Verifying v${p.m.version}…" else "正在校验 v${p.m.version}…"
             } else {
-                LiquidRowPillButton(
-                    text = s.cancel,
-                    onClick = onCancel,
+                val percent = (p.done * 100 / p.total).coerceIn(0, 100)
+                "${s.updDownloadingPrefix}${p.m.version} · $percent%"
+            }
+            is UpdatePhase.Ready -> if (p.pending) {
+                if (s.isEn) "Waiting for the session or transfer to finish" else "会话和传输结束后将请求安装"
+            } else "v${p.m.version}${s.updReadySuffix}"
+            is UpdatePhase.Failed -> "${s.updFailedPrefix}${p.message}"
+        }
+        SettingsRow(
+            title = if (s.isEn) "Current v${updater.currentVersion}" else "当前版本 v${updater.currentVersion}",
+            subtitle = status,
+            subtitleColor = if (phase is UpdatePhase.Failed) c.redText else c.label2,
+            subtitleMaxLines = 4,
+            onClick = onOpenReleaseNotes,
+        ) {
+            when (phase) {
+                UpdatePhase.Checking -> LiquidRowPillButton(text = s.updCheckingBtn, enabled = false, onClick = {})
+                is UpdatePhase.Downloading -> LiquidRowPillButton(text = s.cancel, onClick = updater::cancel)
+                is UpdatePhase.Failed -> LiquidRowPillButton(text = s.retry, onClick = updater::retry)
+                else -> LiquidRowPillButton(
+                    text = if (phase == UpdatePhase.UpToDate) s.updRecheckBtn else s.updCheckBtn,
+                    onClick = updater::check,
                 )
             }
-            is UpdatePhase.Ready -> LiquidRowPillButton(
-                text = s.updInstallBtn,
-                style = PillButtonStyle.Primary,
-                onClick = onInstall,
+        }
+        val manifest = when (val p = phase) {
+            is UpdatePhase.Available -> p.m
+            is UpdatePhase.Downloading -> p.m
+            is UpdatePhase.Ready -> p.m
+            is UpdatePhase.Failed -> p.m
+            else -> null
+        }
+        if (manifest != null) {
+            HairlineDivider(modifier = Modifier.padding(start = 16.dp))
+            SettingsRow(
+                title = if (s.isEn) "What’s new in v${manifest.version}" else "v${manifest.version} 更新说明",
+                subtitle = manifest.notes,
+                subtitleMaxLines = Int.MAX_VALUE,
             )
-            is UpdatePhase.Failed -> LiquidRowPillButton(
-                text = s.retry,
-                onClick = onRetry,
-            )
+            val p = phase
+            if (p is UpdatePhase.Available || p is UpdatePhase.Ready) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (p !is UpdatePhase.Available || !p.snoozed) {
+                        LiquidSheetButton(
+                            text = if (s.isEn) "Remind me later" else "稍后提醒",
+                            onClick = updater::later,
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (p !is UpdatePhase.Ready || !p.pending) {
+                        LiquidSheetButton(
+                            text = if (p is UpdatePhase.Ready) s.updInstallBtn else s.updNowBtn,
+                            onClick = if (p is UpdatePhase.Ready) updater::install else updater::update,
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+@Composable
+internal fun UpdateReminder(updater: AppUpdater) {
+    val phase by updater.phase.collectAsState()
+    val available = phase as? UpdatePhase.Available ?: return
+    if (!available.prompt) return
+    val s = RcL10n.current
+    AlertDialog(
+        onDismissRequest = updater::later,
+        title = { Text("${s.updFoundPrefix}${available.m.version}") },
+        text = {
+            Text(
+                "v${updater.currentVersion} → v${available.m.version}\n\n${available.m.notes}",
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = { TextButton(onClick = updater::update) { Text(s.updNowBtn) } },
+        dismissButton = {
+            TextButton(onClick = updater::later) { Text(if (s.isEn) "Remind me later" else "稍后提醒") }
+        },
+    )
 }

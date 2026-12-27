@@ -67,6 +67,29 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
         node.sh.changed();
         tokio::time::timeout(Duration::from_millis(500), wait).await.unwrap();
     });
+    #[cfg(feature = "desktop")]
+    {
+        let pid = std::process::id();
+        let request = format!("reserve-install\t{pid}");
+        let peer = SecretKey::generate().public();
+        let open = term::Open::basic(term::What::Exec, String::new(), String::new());
+        let term = hosting::term_lease(&node.sh, peer, &open)?;
+        assert_eq!(node.request(&request), "ok\tbusy");
+        drop(term);
+        let file = node.sh.outbound_files.clone();
+        assert_eq!(node.request(&request), "ok\tbusy");
+        drop(file);
+        node.sh.st.lock().unwrap().active_terms = 1;
+        assert_eq!(node.request(&request), "ok\tbusy");
+        node.sh.st.lock().unwrap().active_terms = 0;
+        assert_eq!(node.request(&request), "ok\tidle");
+        #[cfg(win_mac_desktop)]
+        {
+            assert!(hosting::term_lease(&node.sh, peer, &open).is_err());
+            assert_eq!(node.request(&format!("cancel-install\t{pid}")), "ok");
+            assert!(hosting::term_lease(&node.sh, peer, &open).is_ok());
+        }
+    }
     let before = node.state_generation();
     Node::check_local_ipc_version(|req| Ok(node.request(req)))?;
     assert_eq!(node.state_generation(), before, "version queries must not wake lobby polling");
@@ -218,6 +241,37 @@ impl Node {
                     cmd => self.sh.easytier.manage(cmd == "easytier-install"),
                 };
                 return match r { Ok(()) => "ok\t".into(), Err(e) => format!("err\t{e}") };
+            }
+            // Check the live node under the same lock as stream admission. A snapshot
+            // alone can predate the last transfer or an incoming connection.
+            #[cfg(feature = "desktop")]
+            "reserve-install" if f.len() == 2 && process_alive(f[1]) => {
+                let sh = &self.sh;
+                let st = sh.st.lock().unwrap();
+                if super::lifecycle::renewal_busy(sh, &st) {
+                    return "ok\tbusy".into();
+                }
+                #[cfg(windows)]
+                if sh.privacy.blocks_remote_update(None) || sh.pending_update.available_permits() == 0 {
+                    return "ok\tbusy".into();
+                }
+                #[cfg(win_mac_desktop)]
+                {
+                    let mut st = st;
+                    if st.kvm.is_some() || st.scenes.snapshot(None).mask != 0 || hosting::check_install(sh, &st).is_err() {
+                        return "ok\tbusy".into();
+                    }
+                    // UAC can stay open arbitrarily long. Tie the reservation to
+                    // the requesting lobby's lifetime, including abnormal exits.
+                    st.install_owner = Some(f[1].to_owned());
+                }
+                return "ok\tidle".into();
+            }
+            #[cfg(win_mac_desktop)]
+            "cancel-install" if f.len() == 2 => {
+                let mut st = self.sh.st.lock().unwrap();
+                if st.install_owner.as_deref() == Some(f[1]) { st.install_owner = None; }
+                return "ok".into();
             }
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
             "ipc-version" if f.len() == 1 => return format!("ok\t{}", Self::LOCAL_IPC_VERSION),
@@ -1155,6 +1209,7 @@ impl Shared {
     #[cfg(windows)]
     fn ensure_update_idle(&self, st: &St, from: EndpointId) -> Result<()> {
         ensure_admin_write(st, from, hosting::desktop_unlocked)?;
+        hosting::check_install(self, st).map_err(|_| anyhow!("update handoff"))?;
         let controller = st.hosting.as_ref().filter(|h| h.uses != 0).map(|h| h.id);
         let owner = controller.filter(|id| *id == from).map(|id| id.to_string());
         let files = self.files.connections.lock().unwrap().len() + st.background.len();

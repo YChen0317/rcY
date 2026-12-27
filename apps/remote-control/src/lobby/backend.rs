@@ -736,6 +736,9 @@ struct Sh {
     repaint: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Ordered mutations. A slow IPC reply must never stall the window thread.
     actions: mpsc::SyncSender<Action>,
+    /// Gate IPC viewer launches while the installer owns the node. Repaint
+    /// callbacks must still be able to read sessions during shutdown.
+    viewer_admission: Mutex<()>,
     sessions: Mutex<BTreeMap<EndpointId, SessionEntry>>,
     /// Installing or removing the service.
     busy: Mutex<Option<String>>,
@@ -1526,6 +1529,7 @@ impl Backend {
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),
             repaint: OnceLock::new(),
             actions,
+            viewer_admission: Mutex::default(),
             sessions: Mutex::default(),
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
@@ -1631,11 +1635,9 @@ impl Backend {
 
     /// At process exit give earlier writes (theme, undoable removals) a
     /// bounded chance to finish. Hiding to the tray never waits on the queue.
-    pub(super) fn drain_actions(&self) {
+    pub(super) fn drain_actions(&self) -> bool {
         let (tx, rx) = mpsc::channel();
-        if self.enqueue(move |_| { let _ = tx.send(()); }) {
-            let _ = rx.recv_timeout(Duration::from_secs(1));
-        }
+        self.enqueue(move |_| { let _ = tx.send(()); }) && rx.recv_timeout(Duration::from_secs(1)).is_ok()
     }
 
     /// The preview's answer to anything that would act on the computer.
@@ -1710,6 +1712,12 @@ impl Backend {
 
     pub fn file_transfer(&self) -> Option<FileTransferHandle> {
         self.sh.file_transfer()
+    }
+
+    // Unlike UI snapshots this set also advances while the window is hidden.
+    pub(super) fn transferring(&self) -> bool {
+        self.file_transfer().is_some_and(|handle| handle.pending_sends())
+            || !self.sh.file_task_peers.lock().unwrap().is_empty()
     }
 
     pub fn take_file_events(&self, has_card: bool) -> Vec<FileUiEvent> {
@@ -2048,6 +2056,7 @@ impl Backend {
         }
         let click_at = Instant::now();
         {
+            let Ok(_admission) = self.sh.viewer_admission.try_lock() else { return };
             let mut s = self.sh.sessions.lock().unwrap();
             if s.contains_key(&id) {
                 return;
@@ -2408,20 +2417,41 @@ impl Backend {
         std::process::exit(0);
     }
 
-    pub fn prepare_for_self_update(&self) {
-        self.flush_undoables();
-        self.drain_actions();
-        let is_remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote(_));
-        if is_remote {
-            // Ask the background service helper to close hosted sessions with
-            // `CLOSE_HANDOFF` so viewers automatically reconnect once the
-            // updated service comes back up.
-            if crate::pipe::call(node::PIPE, "prepare-update", Duration::from_secs(3)).is_err() {
-                let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
-            }
-        } else {
-            self.sh.stop_local_handoff();
+    /// Keep the selected node and the viewer list stable through the handoff.
+    pub(super) fn when_idle(&self, install: impl FnOnce(bool) -> Result<()>) -> Result<bool> {
+        let sh = &self.sh;
+        #[cfg(win_mac_desktop)]
+        if !sh.undoables.lock().unwrap().is_empty() || !self.drain_actions() { return Ok(false); }
+        let Ok(_transition) = sh.transition.try_lock() else { return Ok(false) };
+        let Ok(_admission) = sh.viewer_admission.try_lock() else { return Ok(false) };
+        if !sh.sessions.lock().unwrap().is_empty() || self.transferring() || self.busy().is_some() { return Ok(false); }
+        let remote = matches!(*sh.mode.lock().unwrap(), Mode::Remote(_));
+        let service = crate::update::service_uses_current_exe();
+        if service && !remote && install::service_running() == Some(true) {
+            anyhow::bail!("{}", crate::i18n::tr("请从使用后台服务的大厅更新", "Update from the lobby connected to the service"));
         }
+        let pid = std::process::id();
+        let result = sh.request(&format!("reserve-install\t{pid}")).and_then(|reply| match reply.as_str() {
+            "busy" => Ok(false),
+            "idle" => install(service && remote).map(|()| true),
+            _ => anyhow::bail!("Unexpected update reservation reply"),
+        });
+        #[cfg(win_mac_desktop)]
+        if result.is_err() {
+            // A timed out IPC call may still have reserved the service.
+            let _ = sh.request(&format!("cancel-install\t{pid}"));
+        }
+        if !result? { return Ok(false); }
+        #[cfg(win_mac_desktop)]
+        {
+            // Windows has already restarted its own service. Never stop a
+            // different installation's service when updating a portable copy.
+            if !remote { sh.stop_local_handoff(); }
+            crate::goaway::done();
+            std::process::exit(0);
+        }
+        #[cfg(target_os = "linux")]
+        Ok(true)
     }
 
     /// The window closes: sessions hosted here end with `code` (the

@@ -55,6 +55,7 @@ pub trait LobbyApp {
     fn on_close(&mut self, ctx: &egui::Context);
     fn on_exit(&mut self);
     fn on_focus_lost(&mut self);
+    fn background_tick(&mut self, _ctx: &egui::Context) -> Option<Duration> { None }
 }
 
 thread_local! {
@@ -1111,8 +1112,11 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 host.window.request_redraw();
             }
         }
-        event_loop.set_control_flow(match host.next_repaint {
-            Some(when) if host.drawable() => ControlFlow::WaitUntil(when),
+        let deadline = if host.drawable() { host.next_repaint } else {
+            host.app.background_tick(&host.egui_ctx).map(|delay| Instant::now() + delay)
+        };
+        event_loop.set_control_flow(match deadline {
+            Some(when) => ControlFlow::WaitUntil(when),
             _ => ControlFlow::Wait,
         });
     }

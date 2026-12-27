@@ -50,6 +50,10 @@ pub struct LobbyArgs {
     /// Start in the tray, without the window (at logon, with the service).
     #[arg(long, hide = true)]
     hidden: bool,
+    // The new process starts before the old lobby releases its profile.
+    #[cfg(win_mac_desktop)]
+    #[arg(long, hide = true, require_equals = true)]
+    wait_for_update: Option<u32>,
 }
 
 /// Started from Explorer, the console window is this process's alone (or absent
@@ -232,6 +236,10 @@ fn local_time() -> (i32, u32, u32, u32, u32, u32) {
 }
 
 pub fn run(a: LobbyArgs) -> Result<()> {
+    #[cfg(win_mac_desktop)]
+    if let Some(pid) = a.wait_for_update {
+        crate::update::wait_pid_exit(pid, 15_000)?;
+    }
     // The preview keeps away from the real lobby's folder.
     let key = match (backend::PREVIEW, a.key) {
         (_, Some(k)) => k,

@@ -59,7 +59,7 @@ final class ParityLogicTests: XCTestCase {
         XCTAssertEqual(selected.tag, "ios-v0.10")
         XCTAssertEqual(selected.version, "0.10")
         XCTAssertEqual(selected.notes, "Notes")
-        XCTAssertEqual(selected.htmlURL.absoluteString, "https://github.com/example/releases/tag/ios-v0.10")
+        XCTAssertEqual(selected.htmlURL.absoluteString, "https://github.com/YChen0317/rcY/releases/tag/ios-v0.10")
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "v0.10.0").get())
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "ios-v0.10.0").get())
         XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.11").get())
@@ -69,12 +69,12 @@ final class ParityLogicTests: XCTestCase {
         let prerelease = release("ios-v0.4.1-beta.2")
         let final = release("ios-v0.4.1+build")
         let previewOnly = try JSONSerialization.data(withJSONObject: [prerelease])
-        let preview = try AppUpdateParser.latestIOSRelease(from: previewOnly, currentVersion: "0.4").get()
+        let preview = try AppUpdateParser.latestIOSRelease(from: previewOnly, currentVersion: "0.4", channel: .prerelease).get()
         XCTAssertEqual(preview?.tag, "ios-v0.4.1-beta.2")
-        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: previewOnly, currentVersion: "0.4.1").get())
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: previewOnly, currentVersion: "0.4.1", channel: .prerelease).get())
         for releases in [[prerelease, final], [final, prerelease]] {
             let data = try JSONSerialization.data(withJSONObject: releases)
-            let latest = try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.4").get()
+            let latest = try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.4", channel: .prerelease).get()
             XCTAssertEqual(latest?.tag, "ios-v0.4.1+build")
             let fromPreview = try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.4.1-beta.2").get()
             XCTAssertEqual(fromPreview?.tag, "ios-v0.4.1+build")
@@ -90,9 +90,168 @@ final class ParityLogicTests: XCTestCase {
                        .failure(.invalidCurrentVersion))
     }
 
-    private func release(_ tag: String, draft: Bool = false, url: String? = nil) -> [String: Any] {
-        ["tag_name": tag, "draft": draft, "body": "Notes",
-         "html_url": url ?? "https://github.com/example/releases/tag/\(tag)"]
+    func testSelectsOnlyIPAsForChannelAndNeverDowngrades() throws {
+        let releases = try JSONSerialization.data(withJSONObject: [
+            release("ios-v0.7.0", prerelease: true), release("v0.6.2-rc.10"), release("v0.6.2-rc.2"),
+            release("ios-v0.6.1"), release("v0.6.0"), release("v1.4.0-rc.1"), release("v1.4.0-rc.2"),
+            release("v0.8.0", asset: "remote-control.apk"), release("macos-v0.9.0"),
+            release("ios-v1.0.0", draft: true), release("v4.0.0-"), release("v4.0.0-rc..1"),
+        ])
+        let stable = try AppUpdateParser.latestIOSRelease(from: releases, currentVersion: "0.5.0").get()
+        XCTAssertEqual(stable?.version, "0.6.1")
+        let preview = try AppUpdateParser.latestIOSRelease(from: releases, currentVersion: "0.5.0",
+                                                          channel: .prerelease).get()
+        XCTAssertEqual(preview?.version, "0.7.0")
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: releases, currentVersion: "0.6.2-rc.2").get())
+
+        let combined = try JSONSerialization.data(withJSONObject: [
+            release("ios-v0.8.0-rc.1"), release("v0.9.0"), release("v1.0.0", asset: "remote-control.exe")
+        ])
+        for channel in [UpdateChannel.stable, .prerelease] {
+            let result = try AppUpdateParser.latestIOSRelease(from: combined, currentVersion: "0.1.1", channel: channel).get()
+            XCTAssertEqual(result?.version, "0.9.0")
+            XCTAssertEqual(result?.packageURL.absoluteString,
+                           "https://github.com/YChen0317/rcY/releases/download/v0.9.0/remote-control-ios-unsigned.ipa")
+        }
+    }
+
+    func testVersionedIPAMatchesTheTagAndItsOwnChecksum() throws {
+        let hash = String(repeating: "a", count: 64)
+        for (tag, version) in [("v0.2.0", "0.2.0"), ("ios-v0.2.0-rc.1", "0.2.0-rc.1")] {
+            let name = "rcY-v\(version)-ios-arm64-unsigned.ipa"
+            var fixture = release(tag)
+            fixture["assets"] = [
+                ["name": name, "size": 3, "digest": "sha256:\(hash)"],
+                ["name": "SHA256SUMS", "size": 100]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: [fixture, release("v0.3.0", asset: name)])
+            let selected = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.1",
+                                                                          channel: .prerelease).get())
+            let base = "https://github.com/YChen0317/rcY/releases/download/\(tag)/"
+            XCTAssertEqual(selected.packageURL.absoluteString, base + name)
+            XCTAssertEqual(selected.checksumsURL?.absoluteString, base + "SHA256SUMS")
+            XCTAssertEqual(selected.checksum(in: "\(hash)  \(name)\n"), hash)
+            XCTAssertNil(selected.checksum(in: "\(hash)  remote-control-ios-unsigned.ipa\n"))
+        }
+    }
+
+    func testRequiresExactIPANameSizeAndMatchingDigest() async throws {
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        var fixture = release("ios-v1.0")
+        fixture["assets"] = [["name": AppReleaseInfo.legacyPackageName, "size": 3, "digest": "sha256:\(hash)"]]
+        let data = try JSONSerialization.data(withJSONObject: [fixture])
+        let candidate = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.1").get())
+        let entry = "\(hash)  remote-control-ios-unsigned.ipa"
+        XCTAssertNil(candidate.checksum(in: "0\(entry.dropFirst())"))
+        XCTAssertEqual(candidate.checksum(in: "\(hash)  remote-control.exe\n\(entry)\n"), hash)
+        XCTAssertNil(candidate.checksum(in: "\(entry).bak"))
+        XCTAssertNil(candidate.checksum(in: "\(entry)\n\(entry)"))
+        XCTAssertNil(candidate.checksum(in: "z\(entry.dropFirst())"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("abc".utf8).write(to: file)
+        XCTAssertTrue(try UpdateChecker.verify(file, size: 3, hash: hash))
+        XCTAssertFalse(try UpdateChecker.verify(file, size: 4, hash: hash))
+        try Data("xyz".utf8).write(to: file)
+        XCTAssertFalse(try UpdateChecker.verify(file, size: 3, hash: hash))
+
+        let missingHash = await UpdateChecker.download(candidate)
+        XCTAssertEqual(missingHash, .failed(.verification, candidate))
+    }
+
+    func testPublishingASecondIPAPreservesExistingCacheUntilSuccess() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stage = dir.appendingPathComponent("download")
+        let name = "rcY-v0.2.0-ios-arm64-unsigned.ipa"
+        let cache = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "a", count: 64), packageName: name)
+        let preview = try UpdateChecker.cachedPackage(in: dir, hash: String(repeating: "b", count: 64), packageName: name)
+        XCTAssertNotEqual(cache, preview)
+        XCTAssertEqual(preview.lastPathComponent, name)
+        try Data("preview".utf8).write(to: preview)
+        try Data("old".utf8).write(to: cache)
+        XCTAssertThrowsError(try UpdateChecker.publish(stage, to: cache))
+        XCTAssertEqual(try Data(contentsOf: cache), Data("old".utf8))
+        try Data("new".utf8).write(to: stage)
+        try UpdateChecker.publish(stage, to: cache)
+        XCTAssertEqual(try Data(contentsOf: cache), Data("new".utf8))
+        XCTAssertEqual(try Data(contentsOf: preview), Data("preview".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+    }
+
+    @MainActor
+    func testPersistentChannelsAutoDownloadRetryAndPerVersionReminder() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let data = try JSONSerialization.data(withJSONObject: [release("v0.9.0-rc.1"), release("ios-v0.8.0")])
+        let stable = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.1").get())
+        let preview = try XCTUnwrap(AppUpdateParser.latestIOSRelease(from: data, currentVersion: "0.1", channel: .prerelease).get())
+        func updater() -> AppUpdater {
+            AppUpdater(currentVersion: "0.1", defaults: defaults, fetch: { _, channel in
+                .available(channel == .stable ? stable : preview)
+            }, fetchPackage: { .failed(.verification, $0) })
+        }
+        let first = updater()
+        XCTAssertEqual(first.channel, .stable)
+        XCTAssertFalse(first.automaticDownload)
+        first.check()
+        await first.work?.value
+        XCTAssertEqual(first.phase, .available(stable))
+        first.setChannel(.prerelease)
+        await first.work?.value
+        XCTAssertEqual(first.phase, .available(preview))
+        first.setAutomaticDownload(true)
+        await first.work?.value
+        XCTAssertEqual(first.phase, .failed(.verification, preview))
+        first.download()
+        XCTAssertEqual(first.phase, .downloading(preview))
+        await first.work?.value
+        first.remindLater()
+        let second = updater()
+        XCTAssertEqual(second.channel, .prerelease)
+        XCTAssertTrue(second.automaticDownload)
+        second.check()
+        await second.work?.value
+        XCTAssertTrue(second.deferred)
+        XCTAssertEqual(second.phase, .available(preview))
+        second.setChannel(.stable)
+        await second.work?.value
+        XCTAssertFalse(second.deferred)
+        XCTAssertEqual(second.phase, .failed(.verification, stable))
+        second.setChannel(.prerelease)
+        await second.work?.value
+        XCTAssertTrue(second.deferred)
+        XCTAssertEqual(second.phase, .available(preview))
+    }
+
+    @MainActor
+    func testChannelSwitchCancelsPreviousCheck() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let updater = AppUpdater(currentVersion: "0.1", defaults: defaults, fetch: { _, channel in
+            if channel == .stable {
+                try? await Task.sleep(for: .seconds(1))
+                return .failed(.check, nil)
+            }
+            return .upToDate
+        })
+        updater.check()
+        let old = updater.work
+        updater.setChannel(.prerelease)
+        await updater.work?.value
+        await old?.value
+        XCTAssertTrue(old?.isCancelled == true)
+        XCTAssertEqual(updater.phase, .upToDate)
+    }
+
+    private func release(_ tag: String, draft: Bool = false, url: String? = nil,
+                         prerelease: Bool = false, asset: String = "remote-control-ios-unsigned.ipa") -> [String: Any] {
+        ["tag_name": tag, "draft": draft, "body": "Notes", "prerelease": prerelease,
+         "assets": [["name": asset, "size": 3]],
+         "html_url": url ?? "https://github.com/YChen0317/rcY/releases/tag/\(tag)"]
     }
 
     // MARK: Keyboard occlusion and lift

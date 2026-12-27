@@ -117,7 +117,7 @@ object ReleaseNotesStore {
         )
     }
 
-    /** Loads the current version's notes when opened manually from Settings -> About. */
+    /** Loads the current version's notes when opened manually from Settings -> Software Update. */
     fun currentNotes(
         context: Context,
         currentVersion: String,

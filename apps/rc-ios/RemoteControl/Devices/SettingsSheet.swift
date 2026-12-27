@@ -139,14 +139,7 @@ struct SettingsSheet: View {
 
                 NetworkCheckSection(model: model)
 
-                Section(model.tr("关于", "About")) {
-                    LabeledContent {
-                        Text(Self.version)
-                    } label: {
-                        Label(model.tr("版本", "Version"), systemImage: "info.circle")
-                    }
-                    UpdateCheckRow(model: model)
-                }
+                SoftwareUpdateSection(model: model, updater: model.updater)
             }
             .navigationTitle(model.tr("设置", "Settings"))
             .navigationBarTitleDisplayMode(.inline)
@@ -317,12 +310,6 @@ struct SettingsSheet: View {
     private func saveAndClose() {
         save()
         dismiss()
-    }
-
-    private static var version: String {
-        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
-        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        return "\(v) (\(b))"
     }
 }
 
@@ -532,67 +519,6 @@ struct NetworkCheckSection: View {
         case .info: return "信息"
         case .warn: return "注意"
         case .error: return "异常"
-        }
-    }
-}
-
-/// Manual check against GitHub Releases (`ios-v*` tags); opens the release page in Safari to
-/// download the latest IPA for sideloading.
-struct UpdateCheckRow: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.openURL) private var openURL
-
-    var body: some View {
-        HStack(spacing: Theme.Spacing.m) {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("检查更新")
-                    Text(statusText)
-                        .font(.footnote)
-                        .foregroundStyle(statusColor)
-                }
-            } icon: {
-                Image(systemName: "arrow.down.circle")
-            }
-            Spacer(minLength: 0)
-            actionButton
-        }
-    }
-
-    @ViewBuilder
-    private var actionButton: some View {
-        switch model.updatePhase {
-        case .idle, .upToDate:
-            Button("检查") { model.checkForUpdates() }
-                .buttonStyle(.bordered)
-        case .checking:
-            ProgressView()
-                .accessibilityHidden(true)
-        case .available(let release):
-            Button("前往下载") { openURL(release.htmlURL) }
-                .buttonStyle(.borderedProminent)
-        case .failed:
-            Button("重试") { model.checkForUpdates() }
-                .buttonStyle(.bordered)
-        }
-    }
-
-    private var statusText: String {
-        switch model.updatePhase {
-        case .idle: return "手动检查 GitHub 最新版本"
-        case .checking: return "正在检查更新…"
-        case .upToDate: return "已是最新版本"
-        case .available(let release): return "发现新版本 v\(release.version)"
-        case .failed(let message): return message
-        }
-    }
-
-    private var statusColor: Color {
-        switch model.updatePhase {
-        case .available: return .accentColor
-        case .upToDate: return .green
-        case .failed: return .red
-        default: return .secondary
         }
     }
 }

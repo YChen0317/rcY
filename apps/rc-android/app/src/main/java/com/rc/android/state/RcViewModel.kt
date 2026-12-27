@@ -91,6 +91,7 @@ import com.rc.android.model.normalizePhoneDisplaySpec
 import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
 import com.rc.android.update.AppUpdater
+import com.rc.android.update.blocksInstall
 import com.rc.android.video.VideoDecoder
 import androidx.core.content.IntentCompat
 import kotlin.coroutines.coroutineContext
@@ -792,9 +793,24 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    private fun updateBlocked() = blocksInstall(ui.value.sessionPhase, fileWork.value) || sharedItems.value != null
+
+    private val _updateBusy = MutableStateFlow(false)
+    internal val updateBusy = _updateBusy.asStateFlow()
+
     /** Lives with the ViewModel so a download keeps going across activity recreation. */
     fun updater(context: Context): AppUpdater =
-        appUpdater ?: AppUpdater(context).also { appUpdater = it }
+        appUpdater ?: AppUpdater(context, viewModelScope, ::updateBlocked).also { updater ->
+            appUpdater = updater
+            viewModelScope.launch {
+                combine(ui.map { it.sessionPhase }, fileWork, sharedItems) { phase, count, share ->
+                    blocksInstall(phase, count) || share != null
+                }.distinctUntilChanged().collect { busy ->
+                    _updateBusy.value = busy
+                    if (!busy) updater.installWhenIdle()
+                }
+            }
+        }
 
     val decoder = VideoDecoder(
         sessionGen = sessionGen,
@@ -3080,6 +3096,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onCleared() {
         super.onCleared()
+        appUpdater?.close()
         clipboardSync?.close()
         clipboardSync = null
         // The activity is gone for good, but a session in the background goes on until the

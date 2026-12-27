@@ -3,7 +3,7 @@
 用一份配置或批量码将多台 **Windows 被控电脑** 加入主控列表。授权单向生效，被控端不能反控主控端。请妥善保管导出的配置、批量码和中转码，仅用于获授权管理的设备。
 
 > [!IMPORTANT]
-> rcY 桌面端当前停用自动更新。请从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 手动更新主控和被控端。操作前确保仍有其他方式登录目标电脑。
+> Windows 远程更新需配置更新签名公钥。当前可在两端分别打开「设置 → 软件更新」，或从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下载。操作前确保仍有其他方式登录目标电脑。
 
 先用同一版本的 `SHA256SUMS` 核对下载的便携版（例如 `rcY-v0.2.0-windows-x64.exe`）。在目标电脑上复制到固定目录，命名为 `remote-control.exe`，从这里安装服务或启用开机自启。服务会记录启动路径，升级时请在原路径替换程序，保留已有的自定义文件名。
 

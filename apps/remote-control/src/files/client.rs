@@ -45,7 +45,7 @@ pub(crate) fn service_policy(cmd: &FileCommand) -> Result<Option<Vec<TransferSna
 }
 
 pub(crate) async fn run<F>(
-    mut rx: UnboundedReceiver<FileCommand>,
+    mut rx: UnboundedReceiver<api::QueuedCommand>,
     on_event: impl Fn(FileUiEvent) + Send + Sync + 'static,
     dial: impl Fn(EndpointId) -> F + Send + Sync + 'static,
     policy: impl Fn(&FileCommand) -> Result<Option<Vec<TransferSnapshot>>> + Send + Sync + 'static,
@@ -54,7 +54,7 @@ pub(crate) async fn run<F>(
     let emit = Arc::new(on_event);
     let policy = Arc::new(policy);
     let mut peers = HashMap::new();
-    while let Some(cmd) = rx.recv().await {
+    while let Some((cmd, _ticket)) = rx.recv().await {
         let peer = cmd.peer();
         let client = peers.entry(peer).or_insert_with(|| Arc::new(Client {
             peer, dial: dial.clone(), emit: emit.clone(), jobs: Mutex::default(), pending: Mutex::default(),
