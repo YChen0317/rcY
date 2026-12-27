@@ -187,7 +187,8 @@ impl Reorder {
     }
 
     fn can_request_tail(&self, f: u32) -> bool {
-        self.newest == Some(f) && self.behind.len() < BEHIND_MAX as usize && !self.asked.contains_key(&f)
+        self.newest == Some(f) && self.behind.len() < BEHIND_MAX as usize
+            && self.asked.len() < BEHIND_MAX as usize && !self.asked.contains_key(&f)
     }
 
     /// One selective repair per missing frame; QUIC, not this map, repairs keyframe streams.
@@ -258,6 +259,9 @@ impl Reorder {
             n = n.wrapping_add(1);
         }
         self.phase = Phase::Playing { next: n };
+        if self.newest.is_some_and(|last| last > n) {
+            self.track_holes(n, now);
+        }
         self.gap_since = (!self.pending.is_empty()).then_some(now);
         self.last_out = Some(now);
     }
@@ -560,6 +564,13 @@ mod tests {
         assert!(r.next_deadline(t).unwrap() > t + TAIL_WAIT);
         assert_eq!(push(&mut r, 1, 1, false, t + TAIL_WAIT), [1]);
         assert_eq!(r.resends(t + TAIL_WAIT), [tail]);
+
+        let mut r = playing(t);
+        r.on_shard(1, BEHIND_MAX, t);
+        assert_eq!(r.resends(t + TAIL_WAIT).len(), BEHIND_MAX as usize);
+        r.on_shard(1, tail + 1, t + TAIL_WAIT);
+        assert!(r.resends(t + TAIL_WAIT * 2).is_empty());
+        assert_eq!(r.asked.len(), BEHIND_MAX as usize);
     }
 
     #[test]
@@ -571,6 +582,14 @@ mod tests {
             assert!(push(&mut r, 1, id, false, t).is_empty());
         }
         assert_eq!(r.resends(t + RESEND_AFTER), [1]);
+
+        let mut r = playing(t);
+        for id in [10].into_iter().chain(1..=8) {
+            r.on_shard(1, id, t);
+            push(&mut r, 1, id, false, t);
+        }
+        assert_eq!(r.next(), Some(9));
+        assert_eq!(r.resends(t + RESEND_AFTER), [9]);
     }
 
     #[test]
