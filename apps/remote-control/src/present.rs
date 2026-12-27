@@ -14,7 +14,9 @@
 //! while the frame before still waits (one refresh at most; frames that came
 //! meanwhile give way to the newest). Not when frames come faster than the
 //! screen shows them: then every frame would wait a refresh and some would
-//! be lost all the same.
+//! be lost all the same. A short exception in either mode is a measured
+//! delivery gap with several fresh pictures waiting: give each retained
+//! picture a refresh while the receiver's burst budget lasts.
 
 use anyhow::{Context, Result};
 use windows::{
@@ -42,6 +44,7 @@ use crate::{
     decode::Picture,
     gpu::Gpu,
     torgb::ToRgb,
+    video_rx::FramePacing,
     vp::{self, Vp},
 };
 
@@ -314,13 +317,11 @@ impl Presenter {
         }
     }
 
-    /// Normal tail for a waitable swap chain. A measured delivery gap
-    /// can temporarily extend it in the receiver.
-    pub fn burst_tail(&self) -> usize {
-        if self.waitable.is_some() && self.shown && self.window.own_refresh() {
-            usize::from(crate::quality::screen().hz / 60).min(3)
+    pub fn frame_pacing(&self) -> FramePacing {
+        if self.waitable.is_some() && self.shown {
+            FramePacing::new(crate::quality::screen().hz, self.window.own_refresh())
         } else {
-            0
+            FramePacing::default()
         }
     }
 
@@ -360,7 +361,7 @@ impl Presenter {
 
     /// Draws `pic` (showing the top-left `stream` pixels of it) letterboxed into the window.
     /// Returns `Ok(None)` when skipped (window minimized, zero-sized, or wait timed out).
-    pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32)) -> Result<Option<()>> {
+    pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), pace_burst: bool) -> Result<Option<()>> {
         unsafe {
             if is_minimized(self.hwnd) {
                 return Ok(None);
@@ -409,7 +410,7 @@ impl Presenter {
                 crate::log!("cursor overlay: {e:#}");
             }
             drop(back);
-            let own_refresh = self.shown && self.window.own_refresh();
+            let own_refresh = self.shown && (pace_burst || self.window.own_refresh());
             let want_latency = if own_refresh { 1 } else { 2 };
             if want_latency != self.cur_latency {
                 if let Ok(sc2) = self.swap.cast::<IDXGISwapChain2>() {

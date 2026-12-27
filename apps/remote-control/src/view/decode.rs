@@ -83,8 +83,8 @@ struct DecodedFrame {
 
 #[cfg(windows)]
 /// Presents; `Show::Closed` when the window is already gone (closing), which is not an error.
-fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND) -> Result<Show> {
-    match pres.present(gpu, p, size) {
+fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND, pace_burst: bool) -> Result<Show> {
+    match pres.present(gpu, p, size, pace_burst) {
         Ok(Some(())) => Ok(Show::Shown),
         Ok(None) => Ok(Show::Skipped),
         Err(_) if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() => Ok(Show::Closed),
@@ -521,8 +521,8 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        let tail = if was_minimized || dstate.prefer_software { 0 } else { pres.as_ref().unwrap().burst_tail() };
-        let Some(generation) = frames.take_for_present(Duration::from_millis(50), &mut batch, tail) else {
+        let pacing = if was_minimized || dstate.prefer_software { Default::default() } else { pres.as_ref().unwrap().frame_pacing() };
+        let Some(generation) = frames.take_for_present(Duration::from_millis(50), &mut batch, pacing) else {
             break;
         };
         if epoch & 1 != 0 || current_epoch() != epoch {
@@ -583,7 +583,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 continue;
             }
             // Catch up within this refresh, checking for interruption between batches.
-            if !frames.catch_up(generation, &mut more, tail, f.complete_at, |batch| {
+            let Some(pace_burst) = frames.catch_up(generation, &mut more, pacing, f.complete_at, |batch| {
                 if sh.quit.load(Ordering::Relaxed) || current_epoch() != epoch {
                     return None;
                 }
@@ -603,11 +603,11 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                     return None;
                 }
                 Some(f.complete_at)
-            }) {
+            }) else {
                 continue;
-            }
+            };
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd)
+                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd, pace_burst)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
@@ -642,7 +642,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
         {
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd)
+                show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd, false)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
