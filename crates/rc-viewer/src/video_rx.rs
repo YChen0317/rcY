@@ -10,7 +10,7 @@ use bytes::Bytes;
 use iroh::endpoint::Connection;
 use rc_proto::{
     proto::{FrameHeader, KeyframeStreamHeader, Msg},
-    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, RESEND_SLACK, Reorder},
+    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, Reorder},
 };
 use rc_stream::{
     fec::Assembler,
@@ -94,6 +94,11 @@ impl Pictures {
         }
     }
 
+    fn expire(&mut self, now: Instant) {
+        self.asm.set_linger(self.ro.frame_linger());
+        self.asm.expire(now);
+    }
+
     fn push(
         &mut self,
         datagram: &[u8],
@@ -105,10 +110,11 @@ impl Pictures {
         if let Some((h, _)) = ShardHeader::parse(datagram)
             && self.asm.accepts_path_epoch(u64::from(h.path_epoch))
         {
-            self.ro.on_shard(self.ro.epoch(), h.frame, now);
             sample(Sample::Shard(h, datagram.len()));
         }
-        let Some(c) = self.asm.push(datagram, now) else { return };
+        let Some(c) = self.asm.push_with_progress(datagram, now, |frame| {
+            self.ro.on_shard(self.ro.epoch(), frame, now);
+        }) else { return };
         sample(Sample::Complete(c.frame));
         let mut prev_mask = 0u32;
         for &f in &self.recent_acked {
@@ -262,8 +268,7 @@ pub async fn run(
                 let now = Instant::now();
                 rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
                 // Shards sent again must still find their frame.
-                rx.asm.set_linger(FRAME_LINGER.max(rx.ro.rtt * 2 + RESEND_SLACK));
-                rx.asm.expire(now);
+                rx.expire(now);
                 let r = rx.asm.take_report();
                 if r.shards_expected > 0 {
                     let _ = conn.send_datagram(r.encode().into());
@@ -385,6 +390,32 @@ mod tests {
         assert_eq!((key.epoch, key.frame), (epoch, 10));
         assert_eq!(rx.ro.key_decoded(epoch, 10), Some(Msg::KeyReady { epoch, frame: 10 }));
         epoch
+    }
+
+    #[test]
+    fn tail_repair_keeps_partial_shards_until_the_playout_deadline() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut rx = Pictures::new();
+        start_epoch(&mut rx, t);
+        rx.ro.rtt = Duration::from_millis(50);
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 11 };
+        let layout = ShardLayout::new(h.to_bytes().len() + 12, wire::SHARD_HDR + 12);
+        let mut encoder = FrameEncoder::new();
+        let encoded = encoder.encode_frame_parts_with_layout(11, 0, &h.to_bytes(), &[1; 12], layout);
+        let mut packets = encoded.iter();
+        let mut out = Vec::new();
+        let first = packets.next().unwrap();
+        rx.push(first, t, &mut out, |_| panic!("partial ACK"), &mut |_| {});
+        rx.push(first, ms(49), &mut out, |_| panic!("duplicate ACK"), &mut |_| {});
+        assert_eq!(rx.ro.resends(ms(50)), [11]);
+        rx.ro.rtt = Duration::from_millis(10);
+        rx.expire(ms(165));
+        assert_eq!(rx.ro.tick(ms(170)), None);
+        rx.push(packets.next().unwrap(), ms(170), &mut out, |_| {}, &mut |_| {});
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame, 11);
+        assert_eq!(rx.ro.next_deadline(ms(170)), None);
     }
 
     #[test]

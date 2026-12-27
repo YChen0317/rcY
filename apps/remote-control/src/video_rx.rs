@@ -38,6 +38,12 @@ pub struct RxCounters {
 }
 
 const FRAME_QUEUE_CAP: usize = 8;
+// At even 240 fps the ninth normally spaced picture is over 33 ms after
+// the first. Repair or network jitter can release a whole chain at once.
+// Give that burst room without waiting to fill it or relaxing the byte cap.
+const BURST_WINDOW: Duration = Duration::from_millis(32);
+// Wi-Fi delivered 97 pictures within one such window at 120 fps (#18).
+const BURST_FRAME_CAP: usize = 128;
 const FRAME_QUEUE_BYTE_CAP: usize = 8 * 1024 * 1024;
 
 /// Wakeable queue between `video_rx::run` and `view::render_loop`: lets window
@@ -54,9 +60,43 @@ struct FrameQueueState {
     generation: u64,
     first_idr: Option<Instant>,
     frames: Vec<Delivered>,
+    undrained_since: Option<Instant>,
     queued_bytes: usize,
     woken: bool,
     closed: bool,
+}
+
+impl FrameQueueState {
+    // A waitable swap chain can use the last few pictures of a burst on
+    // successive refreshes. Never wait for additional frames, retain a key,
+    // or play through a stale backlog. The decoder still gets every delta.
+    fn drain_into(&mut self, out: &mut Vec<Delivered>, tail: usize, ready: Option<Instant>, now: Instant) {
+        let n = self.frames.len();
+        let mut take = n;
+        if tail > 0 && self.frames.first().is_some_and(|f| !f.header.key) && !self.closed {
+            let prefix = n.saturating_sub(tail).max(usize::from(ready.is_none()));
+            let fresh = |t| now.saturating_duration_since(t) < Duration::from_millis(16);
+            // The repaired predecessor can be newer than every frame behind it.
+            let candidate = if prefix == 0 { ready } else { Some(self.frames[prefix - 1].complete_at) };
+            if candidate.is_some_and(fresh) && self.frames[prefix..].iter().all(|f| fresh(f.complete_at)) {
+                take = prefix;
+            }
+        }
+        // A burst must not pin a slow decoder in one long batch. Give a
+        // superseding keyframe, a reconnect or a close a chance between batches.
+        take = take.min(FRAME_QUEUE_CAP);
+        if take < n {
+            out.extend(self.frames.drain(..take));
+            self.queued_bytes -= out.iter().map(|f| f.data.len()).sum::<usize>();
+            // A full decode batch consumed within this window outpaces even
+            // 240 fps. A second check that takes nothing is not progress.
+            if take > 0 { self.undrained_since = Some(now); }
+            return;
+        }
+        std::mem::swap(&mut self.frames, out);
+        self.undrained_since = None;
+        self.queued_bytes = 0;
+    }
 }
 
 impl FrameQueue {
@@ -66,6 +106,7 @@ impl FrameQueue {
         s.generation = s.generation.checked_add(1).expect("reader generation exhausted");
         s.first_idr = None;
         s.frames.clear();
+        s.undrained_since = None;
         s.queued_bytes = 0;
         s.generation
     }
@@ -80,6 +121,10 @@ impl FrameQueue {
     }
 
     fn push_inner(&self, generation: Option<u64>, f: Delivered) -> FramePush {
+        self.push_at(generation, f, Instant::now())
+    }
+
+    fn push_at(&self, generation: Option<u64>, f: Delivered, now: Instant) -> FramePush {
         let mut s = self.inner.lock().unwrap();
         if s.closed || generation.is_some_and(|g| g != s.generation) {
             return FramePush::Closed;
@@ -88,10 +133,17 @@ impl FrameQueue {
             if !f.data.is_empty() { s.first_idr.get_or_insert(f.complete_at); }
             // Always accept the recovery key, even if it alone exceeds the byte budget.
             s.frames.clear();
+            s.undrained_since = None;
             s.queued_bytes = 0;
-        } else if s.frames.len() >= FRAME_QUEUE_CAP || s.queued_bytes + f.data.len() > FRAME_QUEUE_BYTE_CAP {
+        } else if s.queued_bytes + f.data.len() > FRAME_QUEUE_BYTE_CAP
+            || s.frames.len() >= BURST_FRAME_CAP
+            || (s.frames.len() >= FRAME_QUEUE_CAP
+                && s.undrained_since.is_some_and(|t| now.saturating_duration_since(t) >= BURST_WINDOW))
+        {
             return FramePush::DroppedPFrame;
         }
+        // complete_at is assembly time and can run backwards after a resend.
+        s.undrained_since.get_or_insert(now);
         s.queued_bytes += f.data.len();
         s.frames.push(f);
         self.cv.notify_one();
@@ -111,10 +163,18 @@ impl FrameQueue {
     }
 
     /// Blocks until at least one frame arrives, `wake()` is called, the queue
-    /// closes, or `timeout` elapses. Clears `out` and swaps in queued frames so
-    /// `Vec` capacity is reused across drains. Returns `false` once closed and empty.
+    /// closes, or `timeout` elapses. Reuses `out` across bounded decode batches.
+    /// Returns `false` once closed and empty.
     /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
+    #[cfg(any(not(windows), test))]
     pub fn take_wait_into(&self, timeout: Duration, out: &mut Vec<Delivered>) -> bool {
+        self.take_for_present(timeout, out, 0, None)
+    }
+
+    /// Like `take_wait_into`, with up to `tail` fresh deltas left for the next
+    /// display refresh. Pass the current picture's completion time on a second
+    /// nonblocking drain after waiting for the swap chain.
+    pub fn take_for_present(&self, timeout: Duration, out: &mut Vec<Delivered>, tail: usize, ready: Option<Instant>) -> bool {
         out.clear();
         let mut s = self.inner.lock().unwrap();
         if s.frames.is_empty() && !s.woken && !s.closed && !timeout.is_zero() {
@@ -125,14 +185,14 @@ impl FrameQueue {
         if s.frames.is_empty() && s.closed {
             return false;
         }
-        std::mem::swap(&mut s.frames, out);
-        s.queued_bytes = 0;
+        s.drain_into(out, tail, ready, Instant::now());
         true
     }
 
     /// Blocks until at least one frame arrives, `wake()` is called, the queue
     /// closes, or `timeout` elapses. Returns `None` once closed and empty.
     /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
+    #[cfg(any(target_os = "macos", test))]
     pub fn take_wait(&self, timeout: Duration) -> Option<Vec<Delivered>> {
         let mut out = Vec::new();
         self.take_wait_into(timeout, &mut out).then_some(out)
@@ -298,6 +358,46 @@ mod tests {
     }
 
     #[test]
+    fn issue18_repaired_burst_keeps_the_whole_reference_chain() {
+        use rc_proto::{proto::KeyframeStreamHeader, reorder::Reorder};
+
+        let t = Instant::now();
+        let mut reorder = Reorder::default();
+        reorder.rtt = Duration::from_millis(80);
+        assert_eq!(reorder.tick(t), Some(Msg::NeedKey { epoch: 1 }));
+        let key = idr(0, t);
+        let payload = [key.header.to_bytes().as_slice(), &key.data].concat();
+        let header = KeyframeStreamHeader { epoch: 1, frame: 0, codec: 0, len: payload.len() as u32 };
+        reorder.keyframe_received(header, payload.into(), t).unwrap();
+        assert_eq!(reorder.key_decoded(1, 0), Some(Msg::KeyReady { epoch: 1, frame: 0 }));
+
+        // One late packet holds back ten complete frames at 120 fps.
+        let mut batch = Vec::new();
+        let slot = Duration::from_secs_f64(1.0 / 120.0);
+        for i in 2..=11 {
+            let at = t + slot * i;
+            reorder.on_shard(1, i, at);
+            reorder.push_into(Delivered { epoch: 1, complete_at: at, ..mk_frame(i, false) }, at, &mut batch);
+            if i == 2 {
+                assert_eq!(reorder.resends(at + Duration::from_millis(3)), [1]);
+            }
+        }
+        assert!(batch.is_empty());
+        let repaired = t + slot * 12;
+        assert_eq!(reorder.tick(repaired), None);
+        reorder.push_into(Delivered { epoch: 1, complete_at: repaired, ..mk_frame(1, false) }, repaired, &mut batch);
+        let q = FrameQueue::default();
+        for f in batch {
+            let i = f.frame;
+            assert!(matches!(q.push_at(None, f, repaired), FramePush::Queued), "lost frame {i} after successful repair");
+        }
+        let mut frames = q.take_wait(Duration::ZERO).unwrap();
+        assert_eq!(frames.len(), FRAME_QUEUE_CAP);
+        frames.extend(q.take_wait(Duration::ZERO).unwrap());
+        assert!(frames.iter().map(|f| f.frame).eq(1..=11));
+    }
+
+    #[test]
     fn first_idr_is_recorded_at_ingress_before_superseding_keys_render() {
         let q = FrameQueue::default();
         let a = Instant::now();
@@ -330,15 +430,123 @@ mod tests {
     }
 
     #[test]
+    fn paced_drains_preserve_fresh_deltas_and_catch_up_after_a_slow_present() {
+        let t = Instant::now();
+        let q = FrameQueue::default();
+        let delta = |frame| Delivered {
+            complete_at: t, data: bytes::Bytes::from_static(b"P"), ..mk_frame(frame, false)
+        };
+        for i in 1..=7 { assert!(q.push(delta(i))); }
+        let mut state = q.inner.lock().unwrap();
+        let mut drain = |at, ready| {
+            let mut batch = Vec::new();
+            state.drain_into(&mut batch, 2, ready, at);
+            assert_eq!(state.queued_bytes, state.frames.len());
+            batch.into_iter().map(|f| f.frame).collect::<Vec<_>>()
+        };
+        // Decode every reference, leaving two pictures for upcoming refreshes.
+        assert_eq!(drain(t, None), [1, 2, 3, 4, 5]);
+        assert!(drain(t, Some(t)).is_empty());
+        assert_eq!(drain(t + Duration::from_millis(6), None), [6]);
+        assert_eq!(drain(t + Duration::from_millis(12), None), [7]);
+        drop(state);
+
+        for i in 8..=10 { assert!(q.push(delta(i))); }
+        let mut batch = Vec::new();
+        q.inner.lock().unwrap().drain_into(&mut batch, 2, Some(t), t + Duration::from_millis(20));
+        assert!(batch.iter().map(|f| f.frame).eq(8..=10));
+        assert!(q.push(delta(11)));
+        assert!(q.push(idr(12, t)));
+        assert!(q.take_for_present(Duration::ZERO, &mut batch, 2, Some(t)));
+        assert!(batch.iter().map(|f| f.frame).eq([12]));
+        assert!(q.push(delta(13)));
+        assert!(q.take_for_present(Duration::ZERO, &mut batch, 2, None));
+        assert!(batch.iter().map(|f| f.frame).eq([13]));
+    }
+
+    #[test]
+    fn late_repair_does_not_pace_an_already_stale_tail() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(80);
+        for ready in [None, Some(now)] {
+            let q = FrameQueue::default();
+            if ready.is_none() {
+                assert!(q.push(Delivered { complete_at: now, ..mk_frame(1, false) }));
+            }
+            for i in 2..=3 {
+                assert!(q.push(Delivered { complete_at: old, ..mk_frame(i, false) }));
+            }
+            let mut batch = Vec::new();
+            q.inner.lock().unwrap().drain_into(&mut batch, 2, ready, now);
+            assert_eq!(batch.last().unwrap().frame, 3);
+        }
+    }
+
+    #[test]
     fn frame_limit_drops_only_the_incoming_delta() {
         let q = FrameQueue::default();
+        let start = Instant::now();
+        let push = |i| q.push_at(None, mk_frame(i, i == 0), start + Duration::from_secs_f64(i as f64 / 240.0));
         for i in 0..FRAME_QUEUE_CAP as u32 {
-            assert!(q.push(mk_frame(i, i == 0)));
+            assert!(matches!(push(i), FramePush::Queued));
         }
         let overflow = FRAME_QUEUE_CAP as u32;
-        assert!(matches!(q.push_inner(None, mk_frame(overflow, false)), FramePush::DroppedPFrame));
+        assert!(matches!(push(overflow), FramePush::DroppedPFrame));
         let frames = q.take_wait(Duration::ZERO).unwrap();
         assert!(frames.iter().map(|f| f.frame).eq(0..overflow));
+    }
+
+    #[test]
+    fn slow_decode_still_trips_backpressure_and_a_key_replaces_the_partial_batch() {
+        let q = FrameQueue::default();
+        let t = Instant::now();
+        let delta = |i| Delivered { data: bytes::Bytes::from_static(b"P"), ..mk_frame(i, false) };
+        for i in 0..97 {
+            assert!(matches!(q.push_at(None, delta(i), t), FramePush::Queued));
+        }
+        let mut batch = Vec::new();
+        let drain = t + BURST_WINDOW / 2;
+        q.inner.lock().unwrap().drain_into(&mut batch, 0, None, drain);
+        assert_eq!(batch.len(), FRAME_QUEUE_CAP);
+        assert!(matches!(q.push_at(None, delta(97), t + BURST_WINDOW), FramePush::Queued));
+        let stalled = drain + BURST_WINDOW;
+        assert!(matches!(q.push_at(None, delta(98), stalled), FramePush::DroppedPFrame));
+        assert!(matches!(q.push_at(None, idr(99, stalled), stalled), FramePush::Queued));
+        assert!(q.take_wait(Duration::ZERO).unwrap().iter().map(|f| f.frame).eq([99]));
+    }
+
+    #[test]
+    fn bursts_have_a_hard_limit_and_a_fresh_window_after_drain_reconnect_or_key() {
+        let q = FrameQueue::default();
+        let start = Instant::now();
+        for pass in 0..4 {
+            let now = start + BURST_WINDOW * pass;
+            match pass {
+                1 => {
+                    let mut drained = 0;
+                    while let Some(batch) = q.take_wait(Duration::ZERO) {
+                        if batch.is_empty() { break; }
+                        assert!(batch.len() <= FRAME_QUEUE_CAP);
+                        drained += batch.len();
+                    }
+                    assert_eq!(drained, BURST_FRAME_CAP);
+                }
+                2 => {
+                    // Privacy popouts must discard the entire previous scope, even mid-burst.
+                    assert_eq!(q.take_wait(Duration::ZERO).unwrap().len(), FRAME_QUEUE_CAP);
+                    q.reset_generation();
+                    assert!(q.take_wait(Duration::ZERO).unwrap().is_empty());
+                    assert_eq!(q.first_idr_at(), None);
+                }
+                _ => {}
+            }
+            for i in 0..BURST_FRAME_CAP as u32 {
+                let f = mk_frame(i, pass == 3 && i == 0);
+                assert!(matches!(q.push_at(None, f, now), FramePush::Queued));
+            }
+            let extra = mk_frame(BURST_FRAME_CAP as u32, false);
+            assert!(matches!(q.push_at(None, extra, now), FramePush::DroppedPFrame));
+        }
     }
 
     #[test]

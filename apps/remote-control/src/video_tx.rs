@@ -13,6 +13,7 @@ use std::{
 
 use bytes::Bytes;
 use iroh::endpoint::{Connection, VarInt};
+use rc_proto::reorder::FRAME_DEADLINE;
 use rc_stream::{
     fec::{FrameEncoder, ShardLayout},
     ledger::{ByteLedger, DeliverySample, PathSignal, RtxOnce, VideoGrant},
@@ -28,7 +29,6 @@ use crate::{
 
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 const PLAYOUT_BUDGET: Duration = Duration::from_millis(80);
-const FRAME_DEADLINE: Duration = Duration::from_millis(250);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_DATAGRAM: usize = 1400;
@@ -205,9 +205,9 @@ impl SentEntry {
 }
 
 #[derive(Clone, Copy)]
-enum CleanAck {
-    Assembled { frame: u32, rtt: Duration },
-    DecodedKey { frame: u32 },
+struct CleanAck {
+    frame: u32,
+    rtt: Duration,
 }
 
 struct State {
@@ -311,11 +311,10 @@ impl State {
         if let Some((sent_at, bytes)) = self.in_flight.remove(&ack.frame) && !ack.resent {
             let rtt = now.saturating_duration_since(sent_at);
             self.sec.frame_rtt.push(rtt.as_secs_f64() * 1000.0);
-            let latest = self.frame.wrapping_sub(1);
-            if !ack.recovered && (ack.frame == latest
-                || (ack.frame == latest.wrapping_sub(1) && self.in_flight.contains_key(&latest)))
+            if !ack.recovered && rtt <= PLAYOUT_BUDGET
+                && self.clean_ack.is_none_or(|a| self.frame.wrapping_sub(ack.frame) < self.frame.wrapping_sub(a.frame))
             {
-                self.clean_ack = Some(CleanAck::Assembled { frame: ack.frame, rtt });
+                self.clean_ack = Some(CleanAck { frame: ack.frame, rtt });
                 self.burst_bytes = self.burst_bytes.max(bytes);
             }
         }
@@ -334,34 +333,34 @@ impl State {
 
     fn grant_window(&self, now: Instant, interval: Duration, queued: usize) -> Duration {
         let normal = self.normal_window(now, interval);
-        let frame = match self.clean_ack {
-            Some(CleanAck::Assembled { frame, rtt }) if rtt <= interval => frame,
-            Some(CleanAck::DecodedKey { frame }) => frame,
-            _ => return normal,
-        };
+        let Some(ack) = self.clean_ack else { return normal };
         if queued != 0 || self.pressure_until.is_some_and(|until| now <= until)
             || self.ledger.signal(now) != PathSignal::NoEvidence
         {
             return normal;
         }
 
-        // An ACK can arrive during the next encode. Allow one frame in flight
-        // for at most a slot, with direct confirmation of its predecessor.
+        // At 120 fps a healthy 20 ms path can have three pictures in flight.
+        // Require a contiguous tail after a direct ACK, always within playout.
         let latest = self.frame.wrapping_sub(1);
-        let wire_time = |bytes: u64| Duration::from_secs_f64(bytes as f64 * 8.0 / self.last_bw_bps as f64);
-        let pending = if frame == latest && self.in_flight.is_empty() {
-            Duration::ZERO
-        } else if frame == latest.wrapping_sub(1) && self.in_flight.len() == 1
-            && let Some(&(sent, bytes)) = self.in_flight.get(&latest)
-            && now.saturating_duration_since(sent) <= interval
-        {
-            wire_time(bytes)
-        } else {
+        let count = latest.wrapping_sub(ack.frame);
+        if count as usize != self.in_flight.len() {
             return normal;
-        };
+        }
+        // Once the RTT spans several slots, an ACK can fall on either
+        // side of a planning tick. One extra slot covers that jitter.
+        let limit = if ack.rtt > interval { ack.rtt + interval } else { interval }.min(PLAYOUT_BUDGET);
+        let mut largest = 0;
+        for (&frame, &(sent, bytes)) in &self.in_flight {
+            if latest.wrapping_sub(frame) >= count || now.saturating_duration_since(sent) > limit {
+                return normal;
+            }
+            largest = largest.max(bytes);
+        }
+        let wire_time = |bytes: u64| Duration::from_secs_f64(bytes as f64 * 8.0 / self.last_bw_bps as f64);
         // Unconfirmed traffic stays within playout. A single frame already at
         // the viewer can be larger, e.g. an IDR followed by many tiny deltas.
-        let window = (interval * 2).max(pending).min(PLAYOUT_BUDGET);
+        let window = (interval * 2).max(wire_time(largest)).min(PLAYOUT_BUDGET);
         normal.max(window).max(wire_time(self.burst_bytes))
     }
 
@@ -401,8 +400,11 @@ impl State {
         self.in_flight.clear();
         // KeyReady includes decoding. Accept it within playout even if that
         // took more than one slot. A path switch clears the charged burst.
-        if self.burst_bytes > 0 && self.last_tx_at.is_some_and(|t| now.saturating_duration_since(t) <= PLAYOUT_BUDGET) {
-            self.clean_ack = Some(CleanAck::DecodedKey { frame });
+        if self.burst_bytes > 0 && let Some(sent) = self.last_tx_at {
+            let rtt = now.saturating_duration_since(sent);
+            if rtt <= PLAYOUT_BUDGET {
+                self.clean_ack = Some(CleanAck { frame, rtt });
+            }
         }
     }
 }
@@ -1104,7 +1106,7 @@ mod tests {
         let start = Instant::now();
         let slot = Duration::from_secs_f64(1.0 / 120.0);
         let encode = Duration::from_millis(5);
-        let run = |rtt: Duration| {
+        let run = |small_ms, large_ms| {
             let mut s = active_state(start, 8_000_000);
             let mut acks = VecDeque::<(Instant, Ack)>::new();
             for i in 0..120 {
@@ -1126,12 +1128,38 @@ mod tests {
                 let mut committed = s.ledger.commit_frame(sent, grant, layout, len).unwrap();
                 let frame = s.start_datagram(sent, layout.wire_bytes());
                 s.ledger.shards_sent(sent, &mut committed, layout.data_shards());
+                let rtt = Duration::from_millis(if i % 2 == 0 { small_ms } else { large_ms });
                 acks.push_back((sent + rtt, Ack { frame, recovered: false, resent: false, prev_mask: 0 }));
             }
             s.frame
         };
-        assert_eq!(run(Duration::from_millis(2)), 120);
-        assert_eq!(run(Duration::from_millis(5)), 120);
+        assert_eq!(run(2, 2), 120);
+        assert_eq!(run(5, 5), 120);
+        assert_eq!(run(9, 9), 120);
+        // Before the first ACK, only the normal slot budget applies.
+        assert_eq!(run(20, 20), 119);
+        assert_eq!(run(19, 20), 119);
+        assert_eq!(run(40, 40), 118);
+    }
+
+    #[test]
+    fn multi_slot_credit_requires_a_recent_contiguous_tail_even_across_wrap() {
+        let start = Instant::now();
+        let slot = Duration::from_millis(8);
+        let mut s = active_state(start, 8_000_000);
+        s.frame = u32::MAX - 2;
+        let frames: Vec<_> = (0..5).map(|i| s.start_datagram(start + slot * i, 6_000)).collect();
+        let ack = |frame| Ack { frame, recovered: false, resent: false, prev_mask: 0 };
+        let now = start + Duration::from_millis(34);
+        s.on_ack(ack(frames[1]), now);
+        assert_eq!(s.grant_window(now, slot, 0), slot); // still missing the older ACK
+        s.on_ack(ack(frames[0]), now);
+        assert_eq!(s.grant_window(now, slot, 0), slot * 2);
+        assert_eq!(s.grant_window(now, slot, 1), slot);
+        let stale = start + Duration::from_millis(51);
+        assert_eq!(s.grant_window(stale, slot, 0), s.normal_window(stale, slot));
+        s.on_ack(Ack { recovered: true, ..ack(frames[3]) }, now);
+        assert_eq!(s.grant_window(now, slot, 0), slot);
     }
 
     #[test]
@@ -1159,6 +1187,11 @@ mod tests {
 
     #[test]
     fn issue18_decoded_key_does_not_freeze_video_while_repaying_its_bytes() {
+        check_key_repayment(Duration::from_millis(2));
+        check_key_repayment(Duration::from_millis(20));
+    }
+
+    fn check_key_repayment(rtt: Duration) {
         let start = Instant::now();
         let slot = Duration::from_secs_f64(1.0 / 60.0);
         let mut s = active_state(start, 6_250_000);
@@ -1175,12 +1208,17 @@ mod tests {
         assert!(s.frame_grant(decoded, slot, 0).is_none());
         s.on_key_ready(1, 1, decoded);
         assert!(s.frame_grant(start + slot * 2, slot, 1).is_none());
+        let mut acks = VecDeque::<(Instant, Ack)>::new();
         for i in 2..=60 {
             let now = start + slot * i;
+            while acks.front().is_some_and(|&(at, _)| at <= now) {
+                let (at, ack) = acks.pop_front().unwrap();
+                s.on_ack(ack, at);
+            }
             assert!(s.frame_grant(now, slot, 0).is_some(), "skipped slot {i}");
             let frame = s.start_datagram(now, 3_000);
             s.ledger.charge_sent(0, now, 3_000);
-            s.on_ack(Ack { frame, recovered: false, resent: false, prev_mask: 0 }, now + Duration::from_millis(2));
+            acks.push_back((now + rtt, Ack { frame, recovered: false, resent: false, prev_mask: 0 }));
         }
         assert!(s.burst_bytes < 400_000, "a repaid burst must not subsidize future frames");
     }

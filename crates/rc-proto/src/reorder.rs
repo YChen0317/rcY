@@ -1,6 +1,6 @@
 //! Viewer-side datagram ordering and reliable keyframe recovery. All time is supplied by the caller.
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     time::{Duration, Instant},
 };
 
@@ -8,6 +8,8 @@ use crate::proto::{FRAME_HDR, FrameHeader, KeyframeStreamHeader, Msg};
 
 /// How long the FEC assembler keeps a frame open after its latest shard.
 pub const FRAME_LINGER: Duration = Duration::from_millis(150);
+/// The host gives even a short path this much time for a datagram frame.
+pub const FRAME_DEADLINE: Duration = Duration::from_millis(250);
 /// A later frame is complete but this one is not: give it this long. The host
 /// sends frames one after another, so only the network can reorder them, by
 /// a few milliseconds at most; every millisecond more is frozen picture.
@@ -61,7 +63,9 @@ pub struct Reorder {
     gap_since: Option<Instant>,
     incomplete: BTreeMap<u32, Instant>,
     behind: BTreeMap<u32, Instant>,
-    asked: HashSet<u32>,
+    /// Request time and return budget. Closing an earlier hole must not
+    /// restart the timeout of a request that was already on the wire.
+    asked: HashMap<u32, (Instant, Duration)>,
     newest: Option<u32>,
     lost_at: Option<Instant>,
     last_out: Option<Instant>,
@@ -160,42 +164,66 @@ impl Reorder {
         }
         self.incomplete.insert(frame, now);
         if self.newest.is_none_or(|m| frame > m) {
-            if frame - n <= BEHIND_MAX {
-                for f in n..frame {
-                    if !self.pending.contains_key(&f) {
-                        self.behind.entry(f).or_insert(now);
-                    }
-                }
-            }
             self.newest = Some(frame);
+            self.track_holes(n, now);
         }
+    }
+
+    fn track_holes(&mut self, next: u32, now: Instant) {
+        let Some(last) = self.newest else { return };
+        // A long out-of-order run can still have only one or two holes.
+        // Scan only for newly repairable holes, at most pending.len() + 8
+        // positions even when the incoming sequence number jumps far ahead.
+        let complete = self.pending.len() - usize::from(self.pending.contains_key(&last));
+        let missing = (last.saturating_sub(next) as usize).saturating_sub(complete);
+        if missing <= self.behind.len() || missing > BEHIND_MAX as usize {
+            return;
+        }
+        for f in next..last {
+            if !self.pending.contains_key(&f) {
+                self.behind.entry(f).or_insert(now);
+            }
+        }
+    }
+
+    fn can_request_tail(&self, f: u32) -> bool {
+        self.newest == Some(f) && self.behind.len() < BEHIND_MAX as usize && !self.asked.contains_key(&f)
     }
 
     /// One selective repair per missing frame; QUIC, not this map, repairs keyframe streams.
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
         let mut out: Vec<_> = self.behind.iter()
-            .filter(|&(f, t)| now.duration_since(*t) >= RESEND_AFTER && !self.asked.contains(f))
+            .filter(|&(f, t)| now.duration_since(*t) >= RESEND_AFTER && !self.asked.contains_key(f))
             .map(|(&f, _)| f)
             .collect();
         if let Some((&f, &t)) = self.incomplete.last_key_value()
-            && self.newest == Some(f)
+            && self.can_request_tail(f)
             && now.duration_since(t) >= TAIL_WAIT
-            && !self.asked.contains(&f)
         {
             out.push(f);
         }
-        self.asked.extend(&out);
+        let back = self.rtt.mul_f64(1.5) + RESEND_SLACK;
+        self.asked.extend(out.iter().map(|&f| (f, (now, back))));
         self.resend_asked += out.len() as u64;
         out
     }
 
-    fn waits(&self, f: u32) -> (Duration, Duration) {
-        if self.asked.contains(&f) {
-            let back = self.rtt.mul_f64(1.5) + RESEND_SLACK;
-            (GAP_WAIT.max(RESEND_AFTER + back), STUCK_WAIT.max(TAIL_WAIT + back))
-        } else {
-            (GAP_WAIT, STUCK_WAIT)
-        }
+    fn deadline(&self, f: u32, base: Instant) -> Instant {
+        let Some(&(sent, budget)) = self.asked.get(&f) else { return base };
+        // Do not extend an existing request when RTT spikes. If it was
+        // issued during a spike that has since cleared, still allow the
+        // sender's short-path window before giving up.
+        let current = self.rtt.mul_f64(1.5) + RESEND_SLACK;
+        base.max(sent + budget.min(current.max(FRAME_DEADLINE)))
+    }
+
+    /// The assembler must still accept shards until outstanding repairs expire.
+    pub fn frame_linger(&self) -> Duration {
+        let normal = FRAME_LINGER.max(self.rtt * 2 + RESEND_SLACK);
+        self.asked.keys().filter_map(|&f| {
+            let &last = self.incomplete.get(&f)?;
+            Some(self.deadline(f, last + STUCK_WAIT).duration_since(last))
+        }).fold(normal, Duration::max)
     }
 
     /// A complete datagram frame. It cannot start or recover a chain.
@@ -207,12 +235,13 @@ impl Reorder {
         }
         self.incomplete.remove(&frame);
         self.behind.remove(&frame);
-        if self.asked.remove(&frame) {
+        if self.asked.remove(&frame).is_some() {
             self.resend_saved += 1;
         }
         if frame != n && !d.header.key {
             self.pending.entry(frame).or_insert(d);
             self.gap_since.get_or_insert(now);
+            self.track_holes(n, now);
             return;
         }
         // A normal intra frame in an already-live epoch can skip an earlier gap.
@@ -220,7 +249,7 @@ impl Reorder {
             self.pending.retain(|&f, _| f > frame);
             self.incomplete.retain(|&f, _| f > frame);
             self.behind.retain(|&f, _| f > frame);
-            self.asked.retain(|&f| f > frame);
+            self.asked.retain(|&f, _| f > frame);
         }
         out.push(d);
         n = frame.wrapping_add(1);
@@ -241,18 +270,18 @@ impl Reorder {
         let n = self.next()?;
         // Loss expiry is strict; resend thresholds are inclusive.
         let after = Duration::from_nanos(1);
-        let mut earliest = self.gap_since.map(|t| t + self.waits(n).0 + after);
+        let mut earliest = self.gap_since.map(|t| self.deadline(n, t + GAP_WAIT) + after);
         let mut schedule = |t: Instant| {
             earliest = Some(earliest.map_or(t, |prev| prev.min(t)));
         };
         for (&f, &t) in &self.incomplete {
-            schedule(t + self.waits(f).1 + after);
-            if self.newest == Some(f) && !self.asked.contains(&f) {
+            schedule(self.deadline(f, t + STUCK_WAIT) + after);
+            if self.can_request_tail(f) {
                 schedule(t + TAIL_WAIT);
             }
         }
         for (&f, &t) in &self.behind {
-            if !self.asked.contains(&f) {
+            if !self.asked.contains_key(&f) {
                 schedule(t + RESEND_AFTER);
             }
         }
@@ -265,8 +294,8 @@ impl Reorder {
             return Some(self.request_key());
         }
         let n = self.next()?;
-        let gap = self.gap_since.is_some_and(|t| now.duration_since(t) > self.waits(n).0);
-        let stuck = self.incomplete.iter().any(|(&f, &t)| now.duration_since(t) > self.waits(f).1);
+        let gap = self.gap_since.is_some_and(|t| now > self.deadline(n, t + GAP_WAIT));
+        let stuck = self.incomplete.iter().any(|(&f, &t)| now > self.deadline(f, t + STUCK_WAIT));
         (gap || stuck).then(|| self.lose_chain(now))
     }
 }
@@ -502,6 +531,75 @@ mod tests {
         assert_eq!(r.tick(expire - Duration::from_nanos(1)), None);
         assert_eq!(r.tick(expire), need(2));
         assert_eq!(r.lost, 1);
+    }
+
+    #[test]
+    fn sparse_losses_in_a_long_burst_are_not_an_outage() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        for id in (2..=9).chain([11]) {
+            r.on_shard(1, id, t);
+            assert!(push(&mut r, 1, id, false, t).is_empty());
+        }
+        assert_eq!(r.resends(t + RESEND_AFTER), [1, 10]);
+        let back = t + Duration::from_millis(25);
+        assert_eq!(push(&mut r, 1, 1, false, back), (1..=9).collect::<Vec<_>>());
+        assert!(r.resends(back).is_empty());
+        assert_eq!(r.tick(back + GAP_WAIT + RESEND_AFTER), None);
+        assert_eq!(push(&mut r, 1, 10, false, back + GAP_WAIT * 2), [10, 11]);
+        assert_eq!((r.resend_saved, r.lost), (2, 0));
+    }
+
+    #[test]
+    fn full_repair_window_does_not_also_request_the_incomplete_tail() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        let tail = BEHIND_MAX + 1;
+        r.on_shard(1, tail, t);
+        assert_eq!(r.resends(t + TAIL_WAIT), (1..tail).collect::<Vec<_>>());
+        assert!(r.next_deadline(t).unwrap() > t + TAIL_WAIT);
+        assert_eq!(push(&mut r, 1, 1, false, t + TAIL_WAIT), [1]);
+        assert_eq!(r.resends(t + TAIL_WAIT), [tail]);
+    }
+
+    #[test]
+    fn an_out_of_order_burst_reveals_a_repairable_hole() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        for id in [10].into_iter().chain(2..=9) {
+            r.on_shard(1, id, t);
+            assert!(push(&mut r, 1, id, false, t).is_empty());
+        }
+        assert_eq!(r.resends(t + RESEND_AFTER), [1]);
+    }
+
+    #[test]
+    fn earlier_repairs_do_not_restart_other_requests_or_pin_a_transient_rtt() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        r.rtt = Duration::from_millis(900);
+        r.on_shard(1, 3, t);
+        assert!(push(&mut r, 1, 3, false, t).is_empty());
+        let sent = t + RESEND_AFTER;
+        assert_eq!(r.resends(sent), [1, 2]);
+        assert_eq!(r.tick(sent + Duration::from_millis(300)), None);
+        r.rtt = Duration::from_millis(20);
+        let now = sent + Duration::from_millis(310);
+        assert_eq!(push(&mut r, 1, 1, false, now), [1]);
+        assert_eq!(r.tick(now + GAP_WAIT + RESEND_AFTER), need(2));
+    }
+
+    #[test]
+    fn a_later_rtt_spike_cannot_extend_an_outstanding_repair() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        r.on_shard(1, 2, t);
+        assert!(push(&mut r, 1, 2, false, t).is_empty());
+        assert_eq!(r.resends(t + RESEND_AFTER), [1]);
+        let deadline = r.next_deadline(t).unwrap();
+        r.rtt = Duration::from_millis(900);
+        assert_eq!(r.next_deadline(t), Some(deadline));
+        assert_eq!(r.tick(deadline), need(2));
     }
 
     #[test]

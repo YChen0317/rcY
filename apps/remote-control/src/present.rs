@@ -314,6 +314,15 @@ impl Presenter {
         }
     }
 
+    /// At most one 60 Hz interval of follow-up pictures, paced by DXGI.
+    pub fn burst_tail(&self) -> usize {
+        if self.waitable.is_some() && self.shown && self.window.own_refresh() {
+            usize::from(crate::quality::screen().hz / 60).min(3)
+        } else {
+            0
+        }
+    }
+
     /// Waits up to `timeout_ms` for the swap chain's waitable frame-latency
     /// object if not already acquired. Returns `false` on timeout (or wait
     /// failure), in which case `Present` must NOT be called.

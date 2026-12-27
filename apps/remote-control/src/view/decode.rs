@@ -180,7 +180,7 @@ fn decode_batch(
     last_key_req: &mut Option<Instant>,
     state: &mut DecodeState,
 ) -> Option<DecodedFrame> {
-    // FrameQueue::take_wait_into drains a whole batch; a keyframe, if present, is first.
+    // A keyframe, if present, is always first in the decode batch.
     let mut newest = None;
     for f in batch.drain(..) {
         let size = (f.header.width as u32, f.header.height as u32);
@@ -385,7 +385,7 @@ impl EarlyRender {
 }
 
 #[cfg(windows)]
-/// Decodes every frame (delta frames depend on each other) and presents the newest.
+/// Decode every reference and present the newest picture selected for this refresh.
 pub(super) fn render_loop(
     sh: &Shared,
     frames: Arc<FrameQueue>,
@@ -521,7 +521,8 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
+        let tail = if was_minimized || dstate.prefer_software { 0 } else { pres.as_ref().unwrap().burst_tail() };
+        if !frames.take_for_present(Duration::from_millis(50), &mut batch, tail, None) {
             break;
         }
         if epoch & 1 != 0 || current_epoch() != epoch {
@@ -581,8 +582,8 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 pending_present = true;
                 continue;
             }
-            // Swapchain is ready now; drain any newer frames that arrived during the wait.
-            if frames.take_wait_into(Duration::ZERO, &mut more)
+            // Catch up after the swap-chain wait without discarding the fresh tail.
+            if frames.take_for_present(Duration::ZERO, &mut more, tail, Some(f.complete_at))
                 && !more.is_empty()
                 && let Some(n) = decode_batch(
                     &mut more,
