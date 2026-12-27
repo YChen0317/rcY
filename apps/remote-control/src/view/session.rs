@@ -779,7 +779,7 @@ pub(super) fn run_connected(
                 if rescope {
                     // Close the old producer completely before discarding any old queued video.
                     let _ = (&mut video_handle).await;
-                    let _ = frames.take_wait(Duration::ZERO);
+                    frames.reset_generation();
                 }
                 let started = Instant::now();
                 let deadline = started + REJOIN_FOR;

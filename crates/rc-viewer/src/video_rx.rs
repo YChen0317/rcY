@@ -10,7 +10,7 @@ use bytes::Bytes;
 use iroh::endpoint::Connection;
 use rc_proto::{
     proto::{FrameHeader, KeyframeStreamHeader, Msg},
-    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, RESEND_SLACK, Reorder},
+    reorder::{Delivered, FRAME_LINGER, REPORT_EVERY, Reorder},
 };
 use rc_stream::{
     fec::Assembler,
@@ -19,6 +19,11 @@ use rc_stream::{
 use tokio::sync::mpsc;
 
 pub const MAX_KEYFRAME_BYTES: u32 = 16 * 1024 * 1024;
+const READ_BATCH: usize = 64;
+// A repair can sit behind an entire burst (97 frames on the #18 LAN,
+// often two shards per frame). Take a bounded snapshot, never re-poll
+// a busy socket until it's empty or wait for another packet.
+const DEADLINE_BATCH: usize = READ_BATCH * 4;
 
 pub async fn read_keyframe_stream(
     recv: &mut iroh::endpoint::RecvStream,
@@ -94,6 +99,11 @@ impl Pictures {
         }
     }
 
+    fn expire(&mut self, now: Instant) {
+        self.asm.set_linger(self.ro.frame_linger());
+        self.asm.expire(now);
+    }
+
     fn push(
         &mut self,
         datagram: &[u8],
@@ -105,10 +115,11 @@ impl Pictures {
         if let Some((h, _)) = ShardHeader::parse(datagram)
             && self.asm.accepts_path_epoch(u64::from(h.path_epoch))
         {
-            self.ro.on_shard(self.ro.epoch(), h.frame, now);
             sample(Sample::Shard(h, datagram.len()));
         }
-        let Some(c) = self.asm.push(datagram, now) else { return };
+        let Some(c) = self.asm.push_with_progress(datagram, now, |frame| {
+            self.ro.on_shard(self.ro.epoch(), frame, now);
+        }) else { return };
         sample(Sample::Complete(c.frame));
         let mut prev_mask = 0u32;
         for &f in &self.recent_acked {
@@ -151,6 +162,17 @@ impl Pictures {
     }
 }
 
+// When a timer fires, check for packets already buffered by QUIC before
+// discarding a partial frame or abandoning its reference chain. Do not
+// wait for another packet or let a busy path defer a timer indefinitely.
+async fn ready_batch<E>(read: impl std::future::Future<Output = Result<usize, E>>) -> Result<usize, E> {
+    tokio::select! {
+        biased;
+        result = read => result,
+        _ = std::future::ready(()) => Ok(0),
+    }
+}
+
 pub async fn run(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
@@ -171,37 +193,21 @@ pub async fn run(
     let mut prev_report_epoch: Option<u64> = None;
     let mut prev_rx_bytes = 0u64;
     let mut prev_report_at: Option<Instant> = None;
+    let mut packets = vec![Bytes::new(); DEADLINE_BATCH];
+    let mut acks = Vec::with_capacity(READ_BATCH);
+    enum Wake { Data(usize), Deadline, Report }
     loop {
         // Both timers stop while there is nothing to look for or report.
         let now = Instant::now();
-        let mut deadline = rx.ro.next_deadline(now);
-        if deadline.is_some_and(|d| d <= now) {
-            run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
-            deadline = rx.ro.next_deadline(Instant::now());
-        }
+        let deadline = rx.ro.next_deadline(now);
         let reporting = deadline.is_some() || rx.asm.has_partials();
-        tokio::select! {
-            d = conn.read_datagram() => {
-                let Ok(d) = d else { return };
-                if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    audio(d);
-                    continue;
-                }
-                if !wire::is_shard(&d) || drop_shard() {
-                    continue;
-                }
-                let now = Instant::now();
-                let ack = |a: Ack| {
-                    let _ = conn.send_datagram(Bytes::copy_from_slice(&a.encode()));
-                };
-                rx.push(&d, now, &mut delivered, ack, &mut sample);
-                if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
-                    return;
-                }
-                if let Some((after, still)) = rx.ro.recovered.take() {
-                    sample(Sample::Recovered(after, still));
-                }
-            }
+        let wake = if deadline.is_some_and(|d| d <= now) {
+            Wake::Deadline
+        } else { tokio::select! {
+            n = conn.read_many_datagrams(&mut packets[..READ_BATCH]) => match n {
+                Ok(n) => Wake::Data(n),
+                Err(_) => return,
+            },
             ev = async {
                 match rx_events.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -254,16 +260,54 @@ pub async fn run(
                         rx.assembled_meta.retain(|_, (pe, _)| *pe == cur);
                     }
                 }
+                continue;
             }
-            _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {
-                run_deadline(&mut rx, &conn, &ctrl, Instant::now(), &mut sample);
+            _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => Wake::Deadline,
+            _ = tick.tick(), if reporting => Wake::Report,
+        }};
+        let count = match wake {
+            Wake::Data(n) => n,
+            // Start the reliable key handshake before reading any deltas.
+            Wake::Deadline if rx.ro.next().is_none() => 0,
+            _ => match ready_batch(conn.read_many_datagrams(&mut packets)).await {
+                Ok(n) => n,
+                Err(_) => return,
+            },
+        };
+        for batch in packets[..count].chunks_mut(READ_BATCH) {
+            for packet in batch {
+                let d = std::mem::take(packet);
+                if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
+                    audio(d);
+                    continue;
+                }
+                if !wire::is_shard(&d) || drop_shard() { continue; }
+                let now = Instant::now();
+                let ack = |a: Ack| acks.push(Bytes::copy_from_slice(&a.encode()));
+                rx.push(&d, now, &mut delivered, ack, &mut sample);
+                if !deliver_frames(&mut rx, &ctrl, &mut delivered, &mut first_idr_since, &mut push, now) {
+                    flush_acks(&conn, &mut acks);
+                    return;
+                }
+                if let Some((after, still)) = rx.ro.recovered.take() {
+                    sample(Sample::Recovered(after, still));
+                }
             }
-            _ = tick.tick(), if reporting => {
+            flush_acks(&conn, &mut acks);
+        }
+        match wake {
+            Wake::Data(_) => {}
+            Wake::Deadline => run_deadline(&mut rx, &conn, &ctrl, Instant::now(), &mut sample),
+            Wake::Report => {
                 let now = Instant::now();
                 rx.ro.rtt = Duration::from_secs_f64(rc_net::net::selected_path(&conn).1.max(0.0) / 1000.0);
+                // Both timers may have elapsed while the reader was asleep.
+                // Register a due repair before expiring its partial shards.
+                if rx.ro.next_deadline(now).is_some_and(|d| d <= now) {
+                    run_deadline(&mut rx, &conn, &ctrl, now, &mut sample);
+                }
                 // Shards sent again must still find their frame.
-                rx.asm.set_linger(FRAME_LINGER.max(rx.ro.rtt * 2 + RESEND_SLACK));
-                rx.asm.expire(now);
+                rx.expire(now);
                 let r = rx.asm.take_report();
                 if r.shards_expected > 0 {
                     let _ = conn.send_datagram(r.encode().into());
@@ -295,6 +339,19 @@ pub async fn run(
                 prev_lost = rx.ro.lost;
                 prev_resends = (rx.ro.resend_asked, rx.ro.resend_saved);
             }
+        }
+    }
+}
+
+// Only group ACKs for packets already present in this read. One driver wake
+// suffices, but every frame still carries its own RTT sample and repair bits.
+fn flush_acks(conn: &Connection, acks: &mut Vec<Bytes>) {
+    match acks.len() {
+        0 => {}
+        1 => { let _ = conn.send_datagram(acks.pop().unwrap()); }
+        _ => {
+            let _ = conn.send_many_datagrams(acks);
+            acks.clear();
         }
     }
 }
@@ -385,6 +442,100 @@ mod tests {
         assert_eq!((key.epoch, key.frame), (epoch, 10));
         assert_eq!(rx.ro.key_decoded(epoch, 10), Some(Msg::KeyReady { epoch, frame: 10 }));
         epoch
+    }
+
+    #[test]
+    fn queued_repair_precedes_a_late_timeout_without_waiting_for_new_packets() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let t = Instant::now();
+        let mut rx = Pictures::new();
+        start_epoch(&mut rx, t);
+        rx.ro.rtt = Duration::from_millis(10);
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 11 };
+        let layout = ShardLayout::new(h.to_bytes().len() + 12, 1200);
+        let mut enc = FrameEncoder::new();
+        let mut packet = |f| {
+            let encoded = enc.encode_frame_parts_with_layout(f, 0, &h.to_bytes(), &[1; 12], layout);
+            Bytes::copy_from_slice(encoded.iter().next().unwrap())
+        };
+        let mut out = Vec::new();
+        rx.push(&packet(12), t, &mut out, |_| {}, &mut |_| {});
+        assert_eq!(rx.ro.resends(t + Duration::from_millis(3)), [11]);
+        let wake = t + Duration::from_millis(79);
+        assert!(rx.ro.next_deadline(wake).unwrap() < wake);
+        // A repair reached the socket before the reader was scheduled again.
+        let mut buf = [Bytes::new()];
+        let n = rt.block_on(ready_batch(async {
+            buf[0] = packet(11);
+            Ok::<_, ()>(1)
+        })).unwrap();
+        for d in &buf[..n] { rx.push(d, wake, &mut out, |_| {}, &mut |_| {}); }
+        assert_eq!(rx.ro.tick(wake), None);
+        assert_eq!(out.iter().map(|d| d.frame).collect::<Vec<_>>(), [11, 12]);
+        assert_eq!((rx.ro.lost, rx.ro.resend_saved), (0, 1));
+        assert_eq!(rt.block_on(ready_batch(std::future::pending::<Result<usize, ()>>())), Ok(0));
+        assert_eq!(rt.block_on(ready_batch(std::future::ready(Err("closed")))), Err("closed"));
+    }
+
+    #[test]
+    fn issue18_a_partial_tail_survives_the_measured_radio_pause() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut rx = Pictures::new();
+        start_epoch(&mut rx, t);
+        rx.ro.rtt = Duration::from_millis(30);
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 4700 };
+        let hdr = h.to_bytes();
+        let body = vec![1; 11_729 - hdr.len()];
+        let mut enc = FrameEncoder::new();
+        let encoded = enc.encode_frame_parts_with_layout(11, 0, &hdr, &body, ShardLayout::new(11_729, 1341));
+        let mut packets = encoded.iter();
+        let mut out = Vec::new();
+        assert_eq!(packets.len(), 9);
+        for packet in packets.by_ref().take(8) {
+            rx.push(packet, t, &mut out, |_| panic!("partial ACK"), &mut |_| {});
+        }
+        assert_eq!(rx.ro.resends(ms(50)), [11]);
+        assert_eq!(rx.asm.wanted(11).unwrap(), [8]);
+        // In the LAN trace, 276.5 ms separated the first shard from the rest.
+        // No newer frame arrived during that interval. Thirty more
+        // complete deltas followed immediately, all depending on it.
+        rx.expire(ms(250));
+        assert_eq!(rx.ro.tick(ms(250)), None);
+        let last = wire::resent_shard(packets.next().unwrap());
+        rx.push(&last, ms(277), &mut out, |ack| assert!(ack.resent), &mut |_| {});
+        for frame in 12..=41 {
+            let next = enc.encode_frame_parts_with_layout(frame, 0, &hdr, &[1], ShardLayout::new(hdr.len() + 1, 1341));
+            rx.push(&next[0], ms(278), &mut out, |_| {}, &mut |_| {});
+        }
+        assert!(out.iter().map(|d| d.frame).eq(11..=41));
+        assert_eq!((rx.ro.lost, rx.ro.resend_saved), (0, 1));
+    }
+
+    #[test]
+    fn tail_repair_keeps_partial_shards_until_the_playout_deadline() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut rx = Pictures::new();
+        start_epoch(&mut rx, t);
+        rx.ro.rtt = Duration::from_millis(50);
+        let h = FrameHeader { key: false, hevc: false, yuv444: false, width: 64, height: 64, host_us: 11 };
+        let layout = ShardLayout::new(h.to_bytes().len() + 12, wire::SHARD_HDR + 12);
+        let mut encoder = FrameEncoder::new();
+        let encoded = encoder.encode_frame_parts_with_layout(11, 0, &h.to_bytes(), &[1; 12], layout);
+        let mut packets = encoded.iter();
+        let mut out = Vec::new();
+        let first = packets.next().unwrap();
+        rx.push(first, t, &mut out, |_| panic!("partial ACK"), &mut |_| {});
+        rx.push(first, ms(49), &mut out, |_| panic!("duplicate ACK"), &mut |_| {});
+        assert_eq!(rx.ro.resends(ms(50)), [11]);
+        rx.ro.rtt = Duration::from_millis(10);
+        rx.expire(ms(165));
+        assert_eq!(rx.ro.tick(ms(170)), None);
+        rx.push(packets.next().unwrap(), ms(170), &mut out, |_| {}, &mut |_| {});
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame, 11);
+        assert_eq!(rx.ro.next_deadline(ms(170)), None);
     }
 
     #[test]

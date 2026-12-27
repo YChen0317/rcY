@@ -709,6 +709,12 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         #[cfg(target_os = "linux")]
         let caps = caps & !crate::proto::CAN_LOCK_KEYS;
         let (_, mut initial_caps) = watch::channel(caps);
+        #[cfg(windows)]
+        let hello_quality = if init_path == net::PathKind::Direct
+            && rc_net::net::direct_addr(&conn).is_some_and(|a| net::is_lan(a.ip()))
+        {
+            crate::quality::current().initial_lan_quality(hello_quality, init_rtt_ms)
+        } else { hello_quality };
         let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
         log!("viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",

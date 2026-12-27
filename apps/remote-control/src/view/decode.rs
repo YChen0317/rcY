@@ -83,8 +83,8 @@ struct DecodedFrame {
 
 #[cfg(windows)]
 /// Presents; `Show::Closed` when the window is already gone (closing), which is not an error.
-fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND) -> Result<Show> {
-    match pres.present(gpu, p, size) {
+fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND, pace_burst: bool) -> Result<Show> {
+    match pres.present(gpu, p, size, pace_burst) {
         Ok(Some(())) => Ok(Show::Shown),
         Ok(None) => Ok(Show::Skipped),
         Err(_) if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() => Ok(Show::Closed),
@@ -180,7 +180,7 @@ fn decode_batch(
     last_key_req: &mut Option<Instant>,
     state: &mut DecodeState,
 ) -> Option<DecodedFrame> {
-    // FrameQueue::take_wait_into drains a whole batch; a keyframe, if present, is first.
+    // A keyframe, if present, is always first in the decode batch.
     let mut newest = None;
     for f in batch.drain(..) {
         let size = (f.header.width as u32, f.header.height as u32);
@@ -385,7 +385,7 @@ impl EarlyRender {
 }
 
 #[cfg(windows)]
-/// Decodes every frame (delta frames depend on each other) and presents the newest.
+/// Decode every reference and present the newest picture selected for this refresh.
 pub(super) fn render_loop(
     sh: &Shared,
     frames: Arc<FrameQueue>,
@@ -521,9 +521,10 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
+        let pacing = if was_minimized || dstate.prefer_software { Default::default() } else { pres.as_ref().unwrap().frame_pacing() };
+        let Some(generation) = frames.take_for_present(Duration::from_millis(50), &mut batch, pacing) else {
             break;
-        }
+        };
         if epoch & 1 != 0 || current_epoch() != epoch {
             continue;
         }
@@ -581,11 +582,13 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 pending_present = true;
                 continue;
             }
-            // Swapchain is ready now; drain any newer frames that arrived during the wait.
-            if frames.take_wait_into(Duration::ZERO, &mut more)
-                && !more.is_empty()
-                && let Some(n) = decode_batch(
-                    &mut more,
+            // Catch up within this refresh, checking for interruption between batches.
+            let Some(pace_burst) = frames.catch_up(generation, &mut more, pacing, f.complete_at, |batch| {
+                if sh.quit.load(Ordering::Relaxed) || current_epoch() != epoch {
+                    return None;
+                }
+                if let Some(n) = decode_batch(
+                    batch,
                     sh,
                     &gpu,
                     &mut pres,
@@ -593,15 +596,18 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                     last.as_ref().map(|l| l.1),
                     &mut last_key_req,
                     &mut dstate,
-                )
-            {
-                f = n;
-            }
-            if dstate.needs_rebuild || dstate.discard_picture || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                ) {
+                    f = n;
+                }
+                if dstate.needs_rebuild || dstate.discard_picture || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                    return None;
+                }
+                Some(f.complete_at)
+            }) else {
                 continue;
-            }
+            };
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd)
+                show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd, pace_burst)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
@@ -636,7 +642,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
         {
             let Some(result) = with_current_picture(detached, epoch, || {
-                show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd)
+                show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd, false)
             }) else { continue };
             match result {
                 Ok(Show::Shown) => {
