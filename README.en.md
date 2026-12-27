@@ -32,13 +32,15 @@ On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Syn
 
 Check the [changelog](CHANGELOG.md) and the assets for your version. For other targets, see the [build guide in Chinese](docs/DEVELOPMENT.md).
 
+Starting with the next release, filenames will include the full version and any suffix such as `-rc.1`. The examples below use `v0.2.0`. Existing releases such as `v0.1.2` keep their original filenames. Verify each download against the same release’s `SHA256SUMS` before installing. When upgrading, keep the installed path and filename.
+
 | Device | Installation and use |
 | --- | --- |
-| Windows 10 / 11 x64 | Run `remote-control.exe`. Install the background service from Settings to interact with elevated windows, UAC prompts or the sign-in screen. Lock-screen control requires a device in My Devices |
-| [macOS 13+](docs/guides/macos.md) (beta, guide in Chinese) | Choose `arm64` or `x86_64` and move the app to Applications. Grant Screen Recording and Accessibility on the host. Enable login startup for menu bar access |
-| [Linux](apps/remote-control/src/linux/PACKAGING.md) (beta) | On amd64 and arm64, choose `desktop` for X11 and Wayland, `desktop-legacy` for older X11 systems, or `headless` for terminal and file transfer |
-| [Android 10+](docs/guides/android.en.md) | Install `remote-control.apk` on an arm64 device. Use the window hub, trackpad, direct touch, hardware keyboard and mouse, virtual gamepad or custom key layouts |
-| [iOS / iPadOS 16+](docs/guides/ios.en.md) (beta) | Sign and sideload the unsigned IPA. Supports Picture in Picture, Apple Pencil and external keyboards and mice on iPad |
+| Windows 10 / 11 x64 | Download `rcY-v0.2.0-windows-x64.exe`. Before enabling startup or installing the service, copy it to a permanent folder as `remote-control.exe` and run it there. Install the background service from Settings to interact with elevated windows, UAC prompts or the sign-in screen. Lock-screen control requires a device in My Devices |
+| [macOS 13+](docs/guides/macos.md) (beta, guide in Chinese) | Choose `rcY-v0.2.0-macos-arm64.zip` for Apple silicon or the `macos-x64` ZIP for Intel. Extract `rcY-v0.2.0.app`, rename it to `Remote Control.app` and move it to Applications before launching. Grant Screen Recording and Accessibility on the host. Enable login startup for menu bar access |
+| [Linux](apps/remote-control/src/linux/PACKAGING.md) (beta) | Choose an `amd64` or `arm64` package, such as `rcY-v0.2.0-linux-amd64-desktop.deb`. Use `desktop` for X11 and Wayland, `desktop-legacy` for older X11 systems, or `headless` for terminal and file transfer |
+| [Android 10+](docs/guides/android.en.md) | Install `rcY-v0.2.0-android-arm64.apk` on an arm64 device. Use the window hub, trackpad, direct touch, hardware keyboard and mouse, virtual gamepad or custom key layouts |
+| [iOS / iPadOS 16+](docs/guides/ios.en.md) (beta) | Sign and sideload `rcY-v0.2.0-ios-arm64-unsigned.ipa`. Supports Picture in Picture, Apple Pencil and external keyboards and mice on iPad |
 
 1. Open the lobby on the host. On the same LAN, select the computer on the controller. Across networks, paste or scan the host's `rc1…` connection code.
 2. Review the request on the host. Enable automatic approval only for trusted devices. Phones and tablets act as controllers only.

@@ -5,7 +5,7 @@
 用 iPhone 或 iPad 控制 Windows、macOS 或 Linux 电脑（连接 Mac 时自动切换 Mac 键位与快捷键）。iOS / iPadOS 端只做主控，不能被控。
 
 - **系统要求**：iOS / iPadOS 16.0 及以上（arm64）。
-- **安装**。先查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 是否提供未签名 IPA，也可从 [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml) 下载 `remote-control-ios-unsigned` 产物。用 Sideloadly 或 AltStore 通过个人 Apple ID 签名安装。在「设置 → 隐私与安全性」开启开发者模式并信任对应证书。免费 Apple ID 每 7 天需重新签名。
+- **安装**。先查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 是否提供未签名 IPA（如 `rcY-v0.2.0-ios-arm64-unsigned.ipa`），也可从 [iOS Actions](https://github.com/YChen0317/rcY/actions/workflows/ios.yml) 下载 `remote-control-ios-unsigned` 产物。用 Sideloadly 或 AltStore 通过个人 Apple ID 签名安装。在「设置 → 隐私与安全性」开启开发者模式并信任对应证书。免费 Apple ID 每 7 天需重新签名。
 - **更新**。应用内「检查更新」仅查找 `ios-v*` 发布页，其他标签和 Actions 产物需要手动查看。更新时重新下载并签名安装。参见[构建与版本号说明](../../apps/rc-ios/README.md#ci-and-ipa-versions)。
 
 > [!IMPORTANT]
