@@ -92,11 +92,16 @@ jobs:
           "$bin" rcy-config --help
           "$bin" wsl-tunnel --help
           "$bin" wsl-ssh-config laptop
+      - name: Package and test Windows installer
+        shell: pwsh
+        run: ./.github/scripts/package-windows.ps1 -Binary "target/$env:PROFILE/remote-control.exe"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
           name: rcy-windows-x86_64-${{ env.PROFILE }}-unsigned
-          path: target/${{ env.PROFILE }}/remote-control.exe
+          path: |
+            target/${{ env.PROFILE }}/remote-control.exe
+            target/${{ env.PROFILE }}/rcY-v*-windows-x64-setup.exe
           if-no-files-found: error
 
   macos:

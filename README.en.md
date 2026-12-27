@@ -30,6 +30,8 @@ On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Syn
 
 ## Quick start
 
+**Windows 10 / 11 x64** releases offer an installer ending in `-windows-x64-setup.exe`. Run it as an administrator and launch rcY from Start. Run a newer installer to upgrade in place. The Windows row below describes the portable build. Both builds let you enable the background service separately in Settings.
+
 Check the [changelog](CHANGELOG.md) and the assets for your version. For other targets, see the [build guide in Chinese](docs/DEVELOPMENT.md).
 
 Starting with the next release, filenames will include the full version and any suffix such as `-rc.1`. The examples below use `v0.2.0`. Existing releases such as `v0.1.2` keep their original filenames. Verify each download against the same release’s `SHA256SUMS` before installing. When upgrading, keep the installed path and filename.

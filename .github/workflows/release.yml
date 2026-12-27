@@ -164,6 +164,16 @@ jobs:
           "$bin" kvm --help
           "$bin" wsl-ssh-config laptop
 
+      - name: Package and test Windows installer
+        shell: pwsh
+        run: ./.github/scripts/package-windows.ps1 -Binary target/release/remote-control.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcy-windows-installer
+          path: target/release/rcY-v${{ needs.plan.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: remote-control-windows-x86_64-unsigned
@@ -678,6 +688,13 @@ jobs:
               '.version == $version and .sha256 == $sha and .urls == [$url] and (.sig | length > 0)' "$OUT_MANIFEST"
           fi
 
+      - name: Download Windows installer
+        if: needs.plan.outputs.build_windows == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: rcy-windows-installer
+          path: release-dist
+
       - name: Check release assets and generate checksums
         working-directory: release-dist
         env:
@@ -723,6 +740,25 @@ jobs:
           if (dist / f"rcY-v{version}-ios-arm64-unsigned.ipa").is_file():
               notes += "\n\niOS 安装包需要自行签名。"
           Path("release-notes.md").write_text(notes + "\n")
+
+      - name: Describe Windows downloads
+        if: needs.plan.outputs.build_windows == 'true'
+        shell: python
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          import os
+          from pathlib import Path
+          dist = Path("release-dist")
+          setup = dist / f"rcY-v{os.environ['VERSION']}-windows-x64-setup.exe"
+          portable, = (p for p in dist.glob("*.exe") if p != setup)
+          if not setup.stat().st_size or not portable.stat().st_size:
+              raise SystemExit("Missing Windows installer or portable executable")
+          with Path("release-notes.md").open("a") as notes:
+              notes.write("\n### Windows 10 / 11 x64\n\n")
+              notes.write(f"- 安装版 `{setup.name}`，从开始菜单启动，可直接覆盖升级。\n")
+              notes.write(f"- 便携版 `{portable.name}`，下载后直接运行。\n\n")
+              notes.write("后台服务在设置中单独启用。\n")
 
       - uses: actions/upload-artifact@v4
         with:

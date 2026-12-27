@@ -393,6 +393,12 @@ enum DesktopCmd {
     ServiceStatus,
     /// Restart the installed background service.
     RestartService,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    SetupService {
+        #[arg(value_enum)]
+        action: install::SetupAction,
+    },
     /// Manage the SudoVDA virtual display driver and local virtual displays.
     Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
@@ -871,6 +877,8 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         }
         DesktopCmd::ServiceStatus => install::status(),
         DesktopCmd::RestartService => install::restart_service(),
+        #[cfg(windows)]
+        DesktopCmd::SetupService { action } => install::setup_service(action),
         DesktopCmd::Vdisplay(a) => cli::vdisplay(a),
         DesktopCmd::Update(a) => update::run_cli(a),
         DesktopCmd::Deploy(a) => deploy::run_cli(a),
