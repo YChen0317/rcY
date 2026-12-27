@@ -121,6 +121,9 @@ struct State {
 struct NetworkFit {
     limited: bool,
     starting: bool,
+    // The first negotiated picture may already fit below 1080p. A loss
+    // ends fast startup recovery but does not change the original size.
+    initial_short: Option<u32>,
     consecutive: u8,
 }
 
@@ -195,8 +198,7 @@ impl NetworkFit {
         // on an isolated gap or immediately undo a successful downshift.
         let required = if self.limited { 15 } else { 2 };
         if self.consecutive < required { return false; }
-        self.limited = !self.limited;
-        self.consecutive = 0;
+        *self = Self { limited: !self.limited, ..Self::default() };
         true
     }
 }
@@ -913,7 +915,7 @@ impl QualitySession {
         let mut g = self.state.lock().unwrap();
         let Some(s) = g.as_mut() else { return q };
         if s.choice.quality(s.screen) != q { return s.choice.quality(s.screen); }
-        s.network = NetworkFit { limited: true, starting: true, consecutive: 0 };
+        s.network = NetworkFit { limited: true, starting: true, ..Default::default() };
         log!("picture: starting automatic high-refresh LAN stream at 1080p, 10 Mbps ({rtt_ms:.1} ms RTT)");
         s.network.request(q)
     }
@@ -921,7 +923,11 @@ impl QualitySession {
     #[cfg(windows)]
     pub(crate) fn reset_network_fit(&self) {
         if let Some(s) = self.state.lock().unwrap().as_mut() {
-            s.network = NetworkFit::default();
+            // The writer carries queued Quality messages across reconnects.
+            // A pending temporary limit must not override the new Hello.
+            if std::mem::take(&mut s.network).limited {
+                send(s);
+            }
         }
     }
 
@@ -932,8 +938,9 @@ impl QualitySession {
         if s.choice.res != Res::Auto || s.choice.mbps != 0 || s.choice.sharp { return; }
         let Some(((w, h), stream)) = s.streaming else { return };
         // Do not reset a lower tier selected by the host's own AutoSize.
-        if (w.min(h) < 1080 && !s.network.starting)
-            || (!s.network.limited && (w.min(h) == 1080 || stream.max_kbps <= 10_000))
+        let short = w.min(h);
+        if (short < 1080 && s.network.initial_short != Some(short))
+            || (!s.network.limited && (short == 1080 || stream.max_kbps <= 10_000))
         {
             s.network.consecutive = 0;
             return;
@@ -1152,6 +1159,10 @@ impl QualitySession {
     /// The host said what it streams now (`Msg::Info`).
     pub fn set_streaming(&self, size: (u32, u32), streaming: Streaming) {
         if let Some(s) = self.state.lock().unwrap().as_mut() {
+            #[cfg(windows)]
+            if s.network.starting && streaming.fps != 0 {
+                s.network.initial_short.get_or_insert(size.0.min(size.1));
+            }
             s.streaming = Some((size, streaming));
         }
         self.refresh();
@@ -1221,6 +1232,55 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn reconnect_supersedes_a_queued_temporary_limit_once() {
+        let prefs = std::env::temp_dir().join(format!("rc-fit-{}", iroh::SecretKey::generate().public()));
+        let session = QualitySession::at(prefs, "peer", Some(120), None);
+        session.follow_screen(Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 });
+        session.set_streaming((2560, 1440), Streaming { fps: 120, max_kbps: 50_000, ..Default::default() });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.connect(tx);
+        let loss = PlaybackSample { sent: 60, ready: 0, shown: 0, lost: true, gap_ms: 400.0,
+            rtt_ms: 100.0, input_p95_ms: 140.0 };
+        session.observe_playback(loss);
+        session.reset_network_fit();
+        session.reset_network_fit();
+        let q = session.choice().quality(session.screen());
+        assert_eq!(rx.try_recv().unwrap(), Msg::Quality(Quality { short: 1080, kbps: 10_000, ..q }));
+        assert_eq!(rx.try_recv().unwrap(), Msg::Quality(q));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_loss_on_an_ultrawide_stream_can_recover_after_stable_playback() {
+        let prefs = std::env::temp_dir().join(format!("rc-fit-{}", iroh::SecretKey::generate().public()));
+        let session = QualitySession::at(prefs, "peer", Some(0), None);
+        let screen = Screen { size: (2560, 1440), hz: 165, dpi_percent: 100 };
+        session.follow_screen(screen);
+        let q = session.choice().quality(screen);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        session.connect(tx);
+        assert_eq!(session.initial_lan_quality(q, 25.0).kbps, 10_000);
+        let stream = Streaming { fps: 120, max_kbps: 10_000, ..Default::default() };
+        // No-display placeholders do not establish the negotiated size.
+        session.set_streaming((1280, 720), Streaming::default());
+        // A 3840x1600 host fits this screen at 2560x1066 before any AutoSize step.
+        session.set_streaming((2560, 1066), stream);
+        let good = PlaybackSample { sent: 120, ready: 120, shown: 114, lost: false, gap_ms: 23.0,
+            rtt_ms: 8.0, input_p95_ms: 11.0 };
+        session.observe_playback(PlaybackSample { lost: true, ..good });
+        session.set_streaming((1728, 720), stream);
+        for _ in 0..15 { session.observe_playback(good); }
+        assert!(rx.try_recv().is_err(), "keep the host's lower AutoSize tier");
+        session.set_streaming((2560, 1066), stream);
+        for _ in 0..14 { session.observe_playback(good); }
+        assert!(rx.try_recv().is_err());
+        session.observe_playback(good);
+        assert_eq!(rx.try_recv().unwrap(), Msg::Quality(q));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn network_fit_catches_a_stalled_reference_chain_even_without_presentations() {
         // Two 120 Hz sessions lost a reference and showed no pictures for
         // 4.65 s and 2.00 s. The host was still encoding at the start of loss.
@@ -1268,7 +1328,7 @@ mod tests {
         for fps in [20, 30] {
             let mut fit = NetworkFit { limited: true, ..Default::default() };
             let smooth = PlaybackSample { ready: fps, shown: fps, gap_ms: 2000.0 / fps as f64, ..good };
-            let mut start = NetworkFit { limited: true, starting: true, consecutive: 0 };
+            let mut start = NetworkFit { limited: true, starting: true, ..Default::default() };
             assert!(!start.observe(smooth));
             assert!(!start.observe(smooth));
             assert!(start.observe(smooth));

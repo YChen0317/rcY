@@ -169,13 +169,17 @@ impl Reorder {
         }
     }
 
+    fn missing_before_newest(&self, next: u32, last: u32) -> usize {
+        let complete = self.pending.len() - usize::from(self.pending.contains_key(&last));
+        (last.saturating_sub(next) as usize).saturating_sub(complete)
+    }
+
     fn track_holes(&mut self, next: u32, now: Instant) {
         let Some(last) = self.newest else { return };
         // A long out-of-order run can still have only one or two holes.
         // Scan only for newly repairable holes, at most pending.len() + 8
         // positions even when the incoming sequence number jumps far ahead.
-        let complete = self.pending.len() - usize::from(self.pending.contains_key(&last));
-        let missing = (last.saturating_sub(next) as usize).saturating_sub(complete);
+        let missing = self.missing_before_newest(next, last);
         if missing <= self.behind.len() || missing > BEHIND_MAX as usize {
             return;
         }
@@ -187,8 +191,10 @@ impl Reorder {
     }
 
     fn can_request_tail(&self, f: u32) -> bool {
-        self.newest == Some(f) && self.behind.len() < BEHIND_MAX as usize
-            && self.asked.len() < BEHIND_MAX as usize && !self.asked.contains_key(&f)
+        // A large gap isn't tracked in behind until enough frames arrive
+        // out of order. Reserve room for those holes before asking for the tail.
+        self.newest == Some(f) && !self.asked.contains_key(&f)
+            && self.next().is_some_and(|n| self.missing_before_newest(n, f) < BEHIND_MAX as usize)
     }
 
     /// One selective repair per missing frame; QUIC, not this map, repairs keyframe streams.
@@ -609,6 +615,27 @@ mod tests {
         assert_eq!(r.resends(t + TAIL_WAIT).len(), BEHIND_MAX as usize);
         r.on_shard(1, tail + 1, t + TAIL_WAIT);
         assert!(r.resends(t + TAIL_WAIT * 2).is_empty());
+        assert_eq!(r.asked.len(), BEHIND_MAX as usize);
+    }
+
+    #[test]
+    fn a_late_backfill_cannot_overbook_the_repair_window() {
+        let t = Instant::now();
+        let mut r = playing(t);
+        let tail = BEHIND_MAX + 2;
+        r.on_shard(1, tail, t);
+        let fill = t + TAIL_WAIT;
+        let first = r.resends(fill);
+        r.on_shard(1, 2, fill);
+        assert!(push(&mut r, 1, 2, false, fill).is_empty());
+        let due = fill + RESEND_AFTER;
+        let holes = r.resends(due);
+        assert_eq!(r.asked.len(), BEHIND_MAX as usize);
+        assert!(first.is_empty());
+        assert_eq!(holes, (1..tail).filter(|&f| f != 2).collect::<Vec<_>>());
+        assert!(r.next_deadline(due).unwrap() > due);
+        assert_eq!(push(&mut r, 1, 1, false, due), [1, 2]);
+        assert_eq!(r.resends(due), [tail]);
         assert_eq!(r.asked.len(), BEHIND_MAX as usize);
     }
 
