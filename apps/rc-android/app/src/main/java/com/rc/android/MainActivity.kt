@@ -103,6 +103,7 @@ import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.LocalFeedbackPrefs
 import com.rc.android.ui.SettingsScreen
+import com.rc.android.ui.UpdateReminder
 import com.rc.android.ui.liquidPress
 import com.rc.android.ui.resolveRcStrings
 
@@ -154,7 +155,6 @@ class MainActivity : ComponentActivity() {
             // Passed down as State and read only where shown, so 4 Hz updates skip this tree.
             val liveStats = vm.liveStats.collectAsState()
             val updater = remember { vm.updater(this@MainActivity) }
-            val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var pendingRoom by remember { mutableStateOf<com.rc.android.model.EasyTierRoom?>(null) }
@@ -441,13 +441,7 @@ class MainActivity : ComponentActivity() {
                                         networkCheck = state.networkCheck,
                                         onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
-                                        version = updater.currentVersion,
-                                        update = updatePhase,
-                                        onCheckUpdate = { updater.check() },
-                                        onUpdateNow = { updater.update() },
-                                        onCancelUpdate = { updater.cancel() },
-                                        onRetryUpdate = { updater.retry() },
-                                        onInstall = { updater.install() },
+                                        updater = updater,
                                         onOpenReleaseNotes = {
                                             manualReleaseNotes = ReleaseNotesStore.currentNotes(
                                                 context = this@MainActivity,
@@ -694,6 +688,13 @@ class MainActivity : ComponentActivity() {
                         },
                     )
 
+                    if (state.layer == AppLayer.Devices && !settingsOpen && !qrScannerOpen &&
+                        pendingRoom == null && activeReleaseNotes == null && textPreview == null
+                    ) {
+                        val busy by vm.updateBusy.collectAsState()
+                        if (!busy) UpdateReminder(updater)
+                    }
+
                     ReleaseNotesOverlay(
                         payload = activeReleaseNotes,
                         onDismiss = {
@@ -812,6 +813,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        vm.updater(this).onPause()
         escReleaseHandler.removeCallbacks(escHoldRelease)
         vm.clipboardFocus(false)
         gameMouse.releaseTransient()

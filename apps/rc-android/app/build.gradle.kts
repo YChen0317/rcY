@@ -56,7 +56,7 @@ val appVersionCode = appVersionName.substringBefore('+').let { v ->
 
 // RC_UPDATE_URL can override the fork manifest with a comma-separated list for local tests.
 val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: "https://github.com/YChen0317/rcY/releases/latest/download/latest.json"
+    ?: ""
 
 android {
     namespace = "com.rc.android"
@@ -72,6 +72,7 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
+        buildConfigField("int", "RCY_VERSION_CODE_BASE", versionCodeBase.toString())
         buildConfigField("String", "UPDATE_MANIFEST_URLS", "\"$updateManifestUrls\"")
 
         ndk {
@@ -169,4 +170,5 @@ dependencies {
     implementation("io.github.zxing-cpp:android:2.3.0")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20250107")
 }
