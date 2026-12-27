@@ -21,7 +21,7 @@
   </picture>
 </div>
 
-**rcY 0.1.2** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Download the matching package from [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
+**rcY 0.2.0** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Download the matching package from [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
 
 On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Sync](plugins/README.md). Upgrade both ends together to keep SSH sessions independent of desktop drag and drop. Android can remember virtual displays and scaling. See the [rcY guide](docs/RCY_MOD_GUIDE.md) and [release checklist](docs/RELEASE_CHECKLIST.md), both in Chinese.
 
@@ -34,7 +34,7 @@ On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Syn
 
 Check the [changelog](CHANGELOG.md) and the assets for your version. For other targets, see the [build guide in Chinese](docs/DEVELOPMENT.md).
 
-Starting with the next release, filenames will include the full version and any suffix such as `-rc.1`. The examples below use `v0.2.0`. Existing releases such as `v0.1.2` keep their original filenames. Verify each download against the same release’s `SHA256SUMS` before installing. When upgrading, keep the installed path and filename.
+Starting with `v0.2.0`, filenames include the full version and any suffix such as `-rc.1`. Earlier releases such as `v0.1.2` keep their original filenames. Verify each download against the same release’s `SHA256SUMS` before installing. When upgrading, keep the installed path and filename.
 
 | Device | Installation and use |
 | --- | --- |
@@ -147,7 +147,7 @@ Describe the devices involved, the action, the expected result and any behavior 
 - Open **Settings → Software Update** to check [rcY Releases](https://github.com/YChen0317/rcY/releases) and read release notes. Stable (default) offers final versions. Pre-release includes both channels. Switching back never downgrades rcY. Checks run at launch, on channel changes and on request. Update now or set a reminder.
 - Automatic updates are off by default. When enabled, rcY downloads and verifies a compatible package, then waits for sessions and transfers to finish. Approve installation when prompted. Linux uses the system package installer. On iOS, export the IPA, sign it and sideload it. Windows builds have no Authenticode signature. macOS bundles use ad hoc signing and are not notarized.
 - For manual installs, verify the download against `SHA256SUMS`. Before switching builds, stop sync, exit the app and stop any related background services. Keep the old build and a matching configuration backup. To roll back, restore both and recover overwritten files separately. See [Upgrade and rollback (Chinese)](docs/RCY_MOD_GUIDE.md#升級與回退).
-- The Android release uses `com.rc.android`. In-app updates require the same certificate and a higher version code. The version code for `0.1.2` is `100500299`, higher than `100500199` for `0.1.1` and `100400002` for `1.4.0-rc.2`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
+- The Android release uses `com.rc.android`. In-app updates require the same certificate and a higher version code. The version code for `0.2.0` is `100600099`, higher than `100500299` for `0.1.2` and `100500199` for `0.1.1`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
 - EasyTier is an optional external plugin. Windows and Android still use the [upstream plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) and its CNB mirror. These sources distribute only the plugin.
 - rcY is a fork of [Remote Control](https://github.com/Peteroooooooo/remote-control) under [AGPL-3.0](LICENSE). Find the corresponding source under [rcY tags](https://github.com/YChen0317/rcY/tags).
 - Report vulnerabilities privately following the [security policy](SECURITY.md).

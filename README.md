@@ -21,7 +21,7 @@
   </picture>
 </div>
 
-**rcY 0.1.2**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下载对应安装包。上游安装包不含 rcY 扩展。
+**rcY 0.2.0**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下载对应安装包。上游安装包不含 rcY 扩展。
 
 Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远程文件与同步](plugins/README.md)。两端建议同时升级，避免结束桌面拖放时连带中断同一主机的 SSH。Android 支持虚拟屏与缩放记忆。详见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md) 和[发布验收清单](docs/RELEASE_CHECKLIST.md)。
 
@@ -34,7 +34,7 @@ Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远
 
 在[更新记录](CHANGELOG.md)中核对版本和功能。其他平台可按[开发指南](docs/DEVELOPMENT.md)构建。
 
-从下次发布起，下载文件名包含完整版本号，候选版也保留 `-rc.1` 等后缀。下表以 `v0.2.0` 为例，`v0.1.2` 等已发布版本沿用原文件名。先按同一版本的 `SHA256SUMS` 核对下载文件，再安装。升级时保留原安装目录和文件名。
+从 `v0.2.0` 起，下载文件名包含完整版本号，候选版也保留 `-rc.1` 等后缀。`v0.1.2` 及更早版本沿用原文件名。先按同一版本的 `SHA256SUMS` 核对下载文件，再安装。升级时保留原安装目录和文件名。
 
 | 设备 | 安装与用途 |
 | --- | --- |
@@ -127,7 +127,7 @@ Codex 按 [AGENTS.md](AGENTS.md) 协作。用其他助手时可以附上这份�
 - 在「设置 → 软件更新」查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 的适用版本和更新说明。默认 Stable 只接收正式版，Pre-release 同时接收正式版和预发布版，切回 Stable 不降级。启动和切换通道时自动检查，也可以手动检查、立即更新或稍后提醒。
 - 自动更新默认关闭。开启后，下载并校验匹配的安装包，等会话和文件传输结束再安装。按系统提示授权，Linux 通过系统软件安装器更新，iOS 需导出 IPA 重新签名侧载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。
 - 手动下载时，从相应版本的 `SHA256SUMS` 核对文件摘要。换版前先停止同步、退出程序并停止相关后台服务，保留原安装包及对应配置备份。回退时恢复匹配的程序和配置，另行还原已被覆盖的文件。详见[升级与回退](docs/RCY_MOD_GUIDE.md#升級與回退)。
-- Android 发布包为 `com.rc.android`。应用内更新要求同签名且版本码更高。`0.1.2` 的版本码为 `100500299`，高于 `0.1.1` 的 `100500199` 和 `1.4.0-rc.2` 的 `100400002`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
+- Android 发布包为 `com.rc.android`。应用内更新要求同签名且版本码更高。`0.2.0` 的版本码为 `100600099`，高于 `0.1.2` 的 `100500299` 和 `0.1.1` 的 `100500199`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
 - EasyTier 是可选的外部插件。Windows 和 Android 继续使用[上游插件仓库](https://github.com/Peteroooooooo/rc-easytier-plugin)及其 CNB 镜像。这两个来源仅用于插件。
 - rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。对应源码见 [rcY 版本标签](https://github.com/YChen0317/rcY/tags)。
 - 发现安全漏洞请按[安全政策](SECURITY.md)私下报告。
