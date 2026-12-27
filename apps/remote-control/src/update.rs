@@ -940,10 +940,43 @@ fn journal_path(state_dir: &Path) -> PathBuf {
     state_dir.join("update-state.json")
 }
 
+// Inno Setup and the portable build share the same executable. Only an
+// installed copy that passed its post-swap checks owns the Apps entry.
+#[cfg(any(windows, test))]
+fn installer_owns_update(target: &Path, location: &Path, status: &str) -> bool {
+    matches!(status, "ok" | "lobby_pending")
+        && location.is_absolute()
+        && crate::install::same_file(target, &location.join("remote-control.exe"))
+}
+
+#[cfg(windows)]
+fn sync_installer_version(target: &Path, state: &UpdateState, status: &str) -> io::Result<()> {
+    use crate::reg::{HKEY_LOCAL_MACHINE, Key};
+    const SETUP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\rcY_is1";
+    let entry = match Key::open(HKEY_LOCAL_MACHINE, SETUP) {
+        Ok(entry) => entry,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !installer_owns_update(target, Path::new(&entry.text("InstallLocation")?), status)
+        || parse_semver(&state.expected_version).is_none()
+    {
+        return Ok(());
+    }
+    let entry = Key::open_write(HKEY_LOCAL_MACHINE, SETUP)?;
+    entry.set_text("DisplayVersion", &state.expected_version)?;
+    // An unelevated lobby cannot clean up a mapped .old image in Program Files.
+    entry.set_text("rcYPreviousSHA256", &state.old_sha256)
+}
+
 fn finish_attempt(target: &Path, state_dir: &Path, state: &UpdateState, status: &str, error: &str) -> Result<()> {
     write_update_result(state_dir, &state.expected_version, state.attempt_id.as_deref(), status, error)?;
     let backup = with_suffix(target, ".update-backup");
     retire_completed_backup(target, &backup)?;
+    #[cfg(windows)]
+    if let Err(e) = sync_installer_version(target, state, status) {
+        crate::log!("could not refresh the installed Apps entry: {e}");
+    }
     let _ = std::fs::remove_file(journal_path(state_dir));
     Ok(())
 }
@@ -1511,6 +1544,24 @@ mod tests {
         };
         let picked = select_newest_manifest(vec![mk("1.2.10"), mk("1.2.12"), mk("1.2.11")]).unwrap();
         assert_eq!(picked.version, "1.2.12");
+    }
+
+    #[test]
+    fn only_successful_installed_updates_refresh_the_apps_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let location = dir.path().join("rcY");
+        std::fs::create_dir(&location)?;
+        let installed = location.join("remote-control.exe");
+        let portable = dir.path().join("remote-control.exe");
+        std::fs::write(&installed, b"same bytes")?;
+        std::fs::copy(&installed, &portable)?;
+        assert!(installer_owns_update(&installed, &location, "ok"));
+        assert!(installer_owns_update(&installed, &location, "lobby_pending"));
+        assert!(!installer_owns_update(&installed, &location, "rolled_back"));
+        assert!(!installer_owns_update(&installed, &location, "failed"));
+        assert!(!installer_owns_update(&portable, &location, "ok"));
+        assert!(!installer_owns_update(&installed, Path::new(""), "ok"));
+        Ok(())
     }
 
     #[test]

@@ -20,6 +20,7 @@ DefaultDirName={autopf}\rcY
 UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
+UninstallDisplayName=rcY
 UninstallDisplayIcon={app}\remote-control.exe
 CreateUninstallRegKey=ReadyToRegister
 SetupIconFile=..\assets\icon.ico
@@ -58,6 +59,7 @@ Name: "{commonprograms}\rcY"; Filename: "{app}\remote-control.exe"; Check: NeedS
 
 [Code]
 const
+  SetupKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\rcY_is1';
   ServiceKey = 'SYSTEM\CurrentControlSet\Services\remote-control';
 
 var
@@ -102,8 +104,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   { /DIR must not redirect an elevated service to a user-writable directory. }
   if (CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\rcY')) <> 0) or
-     ((FileExists(AppExe) or not NeedShortcut) and not RegKeyExists(HKLM,
-       'Software\Microsoft\Windows\CurrentVersion\Uninstall\rcY_is1')) then begin
+     ((FileExists(AppExe) or not NeedShortcut) and not RegKeyExists(HKLM, SetupKey)) then begin
     Result := CustomMessage('Directory');
     exit;
   end;
@@ -194,6 +195,26 @@ begin
   end;
 end;
 
+{ The updater can retire a running EXE before the old lobby exits. Remove
+  only verified backups, leaving unrelated files in Program Files intact. }
+procedure RemoveRetiredProgram;
+var
+  I: Integer;
+  Previous, FileName: String;
+begin
+  if not RegQueryStringValue(HKLM, SetupKey, 'rcYPreviousSHA256', Previous) then exit;
+  for I := 0 to 4 do begin
+    FileName := AppExe + '.old';
+    if I > 0 then FileName := FileName + '.' + IntToStr(I);
+    try
+      if FileExists(FileName) and (CompareText(GetSHA256OfFile(FileName), Previous) = 0) then
+        DeleteFile(FileName);
+    except
+      Log(GetExceptionMessage);
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   LockPath: String;
@@ -207,6 +228,7 @@ begin
     Abort;
   end;
   RemoveStartupEntries;
+  RemoveRetiredProgram;
   { Startup cleanup can create an empty lock next to the executable. }
   LockPath := ExpandConstant('{app}\update.lock');
   if FileSize64(LockPath, Size) and (Size = 0) then DeleteFile(LockPath);
