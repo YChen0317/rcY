@@ -70,6 +70,8 @@ cargo build --locked -p remote-control
 
 根据改动替换过滤词。测试输出中确认相关用例确实执行，完整过滤列表见 [rcY CI](../.github/workflows/rcy-ci.yml) 的 `windows` 和 `macos` 任务。用 `target/debug/remote-control`（Windows 加 `.exe`）核对 `--version` 和相关子命令的 `--help`。跨平台 `cargo check --target …` 只做静态检查。
 
+验证大厅从公共节点切回局域网时，运行 `cargo test --locked -p remote-control --features relay-tests --bin remote-control -- node::peer:: lobby::ui::tests::route_explanation`。测试在回环地址启动临时中转，把测试端点使用的公共节点域名解析到本机，模拟同一设备更换监听端口。覆盖自动恢复、对端拒绝和握手期间的重试。默认构建不启用中转服务端。
+
 只看大厅外观时，可在 Windows 或 macOS 用 [preview 功能](../apps/remote-control/Cargo.toml)加载模拟设备列表。将密钥路径指向新的测试目录。此模式没有真实节点、托盘或网络，不能验证连接状态。
 
 ```sh

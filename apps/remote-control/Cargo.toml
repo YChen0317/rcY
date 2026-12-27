@@ -9,6 +9,8 @@ publish.workspace = true
 # no service, no network, no tray icon. For trying out the look next to the
 # real lobby (`--features preview`, run with `lobby --key <a throwaway key>`).
 preview = ["desktop"]
+# Opt in to the in-process relay fixture without linking server code into normal builds.
+relay-tests = ["iroh-relay/server"]
 default = ["desktop", "wayland-host"]
 wayland-host = ["desktop", "dep:pipewire", "dep:ashpd", "dep:reis"]
 desktop = [
