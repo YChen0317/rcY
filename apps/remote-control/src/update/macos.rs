@@ -1,6 +1,6 @@
 //! The release archive contains a complete app. Never write into its signed Contents directory.
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr, OsString},
     fs,
     io::{self, Read as _},
     os::unix::{
@@ -117,6 +117,27 @@ fn exchange(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Launch Services may give the restarted lobby a different working directory.
+fn lobby_options(mut args: impl Iterator<Item = OsString>) -> Result<Vec<OsString>> {
+    let mut options = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--view-args" {
+            // This value may itself look like a lobby option.
+            options.push(arg);
+            options.extend(args.next());
+        } else if arg == "--key" {
+            options.push(arg);
+            options.push(std::path::absolute(args.next().context("missing --key path")?)?.into_os_string());
+        } else if let Some(key) = arg.as_bytes().strip_prefix(b"--key=") {
+            options.push("--key".into());
+            options.push(std::path::absolute(OsStr::from_bytes(key))?.into_os_string());
+        } else if !arg.as_bytes().starts_with(b"--wait-for-update=") {
+            options.push(arg);
+        }
+    }
+    Ok(options)
+}
+
 impl Prepared {
     fn new(target: PathBuf) -> Result<Self> {
         let original = identity(&target)?;
@@ -132,9 +153,8 @@ impl Prepared {
         let app = self.dir.path().join(APP);
         ensure!(file_sha256(&app.join(EXE))? == self.binary_sha, "staged executable changed");
         check_signature(&app)?;
+        let options = lobby_options(std::env::args_os().skip(2))?;
         self.replace(|target| {
-            // Keep the original lobby options (including a custom key and --hidden).
-            let options = std::env::args_os().skip(2).filter(|s| !s.as_bytes().starts_with(b"--wait-for-update="));
             run(Command::new("/usr/bin/open")
                 .arg("-n")
                 .arg(target)
@@ -186,6 +206,21 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaunch_preserves_device_key_and_lobby_options() -> Result<()> {
+        let key = std::env::current_dir()?.join("test directory/device.key").into_os_string();
+        for args in [
+            vec!["--hidden", "--key", "test directory/device.key"],
+            vec!["--hidden", "--key=test directory/device.key", "--wait-for-update=42"],
+        ] {
+            let options = lobby_options(args.into_iter().map(OsString::from))?;
+            assert_eq!(options, [OsString::from("--hidden"), "--key".into(), key.clone()]);
+        }
+        let args = ["--view-args", "--key=viewer.key", "--key", "/absolute/device.key"];
+        assert_eq!(lobby_options(args.into_iter().map(OsString::from))?, args);
+        Ok(())
+    }
 
     #[test]
     fn only_updates_the_bundle_containing_the_running_executable() {
