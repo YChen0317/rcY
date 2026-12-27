@@ -173,13 +173,13 @@ impl FrameQueue {
     /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
     #[cfg(any(not(windows), test))]
     pub fn take_wait_into(&self, timeout: Duration, out: &mut Vec<Delivered>) -> bool {
-        self.take_for_present(timeout, out, 0, None)
+        self.take_for_present(timeout, out, 0).is_some()
     }
 
-    /// Like `take_wait_into`, with up to `tail` fresh deltas left for the next
-    /// display refresh. Pass the current picture's completion time on a second
-    /// nonblocking drain after waiting for the swap chain.
-    pub fn take_for_present(&self, timeout: Duration, out: &mut Vec<Delivered>, tail: usize, ready: Option<Instant>) -> bool {
+    /// Leave up to `tail` fresh deltas for the next refresh. Snapshot the
+    /// generation with the batch so a reconnect during decode or DXGI wait
+    /// cannot mix pictures from different readers.
+    pub fn take_for_present(&self, timeout: Duration, out: &mut Vec<Delivered>, tail: usize) -> Option<u64> {
         out.clear();
         let mut s = self.inner.lock().unwrap();
         if s.frames.is_empty() && !s.woken && !s.closed && !timeout.is_zero() {
@@ -188,10 +188,10 @@ impl FrameQueue {
         }
         s.woken = false;
         if s.frames.is_empty() && s.closed {
-            return false;
+            return None;
         }
-        s.drain_into(out, tail, ready, Instant::now());
-        true
+        s.drain_into(out, tail, None, Instant::now());
+        Some(s.generation)
     }
 
     /// Blocks until at least one frame arrives, `wake()` is called, the queue
@@ -201,6 +201,33 @@ impl FrameQueue {
     pub fn take_wait(&self, timeout: Duration) -> Option<Vec<Delivered>> {
         let mut out = Vec::new();
         self.take_wait_into(timeout, &mut out).then_some(out)
+    }
+
+    /// A ready swap chain can catch up several decode batches before one
+    /// present. Snapshot the batch count so new arrivals cannot starve it.
+    /// Stop on a fresh tail, a generation change or an interrupted decode.
+    #[cfg(any(windows, test))]
+    pub fn catch_up(
+        &self,
+        generation: u64,
+        out: &mut Vec<Delivered>,
+        tail: usize,
+        mut ready: Instant,
+        mut decode: impl FnMut(&mut Vec<Delivered>) -> Option<Instant>,
+    ) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        let batches = s.frames.len().div_ceil(FRAME_QUEUE_CAP);
+        for _ in 0..batches {
+            if s.closed || s.generation != generation { return false; }
+            out.clear();
+            s.drain_into(out, tail, Some(ready), Instant::now());
+            if out.is_empty() { break; }
+            drop(s);
+            let Some(at) = decode(out) else { return false };
+            ready = at;
+            s = self.inner.lock().unwrap();
+        }
+        !s.closed && s.generation == generation
     }
 }
 
@@ -462,11 +489,70 @@ mod tests {
         assert!(batch.iter().map(|f| f.frame).eq(8..=10));
         assert!(q.push(delta(11)));
         assert!(q.push(idr(12, t)));
-        assert!(q.take_for_present(Duration::ZERO, &mut batch, 2, Some(t)));
+        assert!(q.take_for_present(Duration::ZERO, &mut batch, 2).is_some());
         assert!(batch.iter().map(|f| f.frame).eq([12]));
         assert!(q.push(delta(13)));
-        assert!(q.take_for_present(Duration::ZERO, &mut batch, 2, None));
+        assert!(q.take_for_present(Duration::ZERO, &mut batch, 2).is_some());
         assert!(batch.iter().map(|f| f.frame).eq([13]));
+    }
+
+    #[test]
+    fn one_refresh_catches_up_a_stale_burst_without_chasing_new_arrivals() {
+        let q = FrameQueue::default();
+        let now = Instant::now();
+        let old = now - Duration::from_millis(80);
+        let delta = |i| Delivered { complete_at: old, ..mk_frame(i, false) };
+        for i in 0..97 {
+            assert!(matches!(q.push_at(None, delta(i), now), FramePush::Queued));
+        }
+        let mut batch = Vec::new();
+        let generation = q.take_for_present(Duration::ZERO, &mut batch, 1).unwrap();
+        let mut decoded: Vec<_> = batch.drain(..).map(|f| f.frame).collect();
+        assert!(q.catch_up(generation, &mut batch, 1, old, |frames| {
+            assert!(frames.len() <= FRAME_QUEUE_CAP);
+            decoded.extend(frames.drain(..).map(|f| f.frame));
+            Some(old)
+        }));
+        assert_eq!(decoded.len(), 97);
+        assert!(decoded.into_iter().eq(0..97));
+
+        for i in 100..116 {
+            assert!(matches!(q.push_at(None, delta(i), now), FramePush::Queued));
+        }
+        let mut calls = 0;
+        assert!(q.catch_up(generation, &mut batch, 1, old, |frames| {
+            calls += 1;
+            if calls == 1 { assert!(q.push(idr(120, now))); }
+            assert_eq!(frames[0].frame, if calls == 1 { 100 } else { 120 });
+            if calls == 2 { assert!(q.push(delta(121))); }
+            Some(old)
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 121);
+
+        for i in 130..146 {
+            assert!(matches!(q.push_at(None, delta(i), now), FramePush::Queued));
+        }
+        assert!(!q.catch_up(generation, &mut batch, 0, old, |_| {
+            q.reset_generation();
+            assert!(q.push(idr(150, now)));
+            Some(old)
+        }));
+        assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 150);
+    }
+
+    #[test]
+    fn a_reconnect_during_the_swap_chain_wait_preserves_the_new_readers_key() {
+        let q = FrameQueue::default();
+        let now = Instant::now();
+        let mut batch = Vec::new();
+        assert!(q.push(idr(1, now)));
+        let generation = q.take_for_present(Duration::ZERO, &mut batch, 1).unwrap();
+        q.reset_generation();
+        assert!(!q.catch_up(generation, &mut batch, 1, now, |_| unreachable!()));
+        assert!(q.push(idr(2, now)));
+        assert!(!q.catch_up(generation, &mut batch, 1, now, |_| unreachable!()));
+        assert_eq!(q.take_wait(Duration::ZERO).unwrap()[0].frame, 2);
     }
 
     #[test]

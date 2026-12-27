@@ -522,9 +522,9 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             });
         }
         let tail = if was_minimized || dstate.prefer_software { 0 } else { pres.as_ref().unwrap().burst_tail() };
-        if !frames.take_for_present(Duration::from_millis(50), &mut batch, tail, None) {
+        let Some(generation) = frames.take_for_present(Duration::from_millis(50), &mut batch, tail) else {
             break;
-        }
+        };
         if epoch & 1 != 0 || current_epoch() != epoch {
             continue;
         }
@@ -582,11 +582,13 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 pending_present = true;
                 continue;
             }
-            // Catch up after the swap-chain wait without discarding the fresh tail.
-            if frames.take_for_present(Duration::ZERO, &mut more, tail, Some(f.complete_at))
-                && !more.is_empty()
-                && let Some(n) = decode_batch(
-                    &mut more,
+            // Catch up within this refresh, checking for interruption between batches.
+            if !frames.catch_up(generation, &mut more, tail, f.complete_at, |batch| {
+                if sh.quit.load(Ordering::Relaxed) || current_epoch() != epoch {
+                    return None;
+                }
+                if let Some(n) = decode_batch(
+                    batch,
                     sh,
                     &gpu,
                     &mut pres,
@@ -594,11 +596,14 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                     last.as_ref().map(|l| l.1),
                     &mut last_key_req,
                     &mut dstate,
-                )
-            {
-                f = n;
-            }
-            if dstate.needs_rebuild || dstate.discard_picture || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                ) {
+                    f = n;
+                }
+                if dstate.needs_rebuild || dstate.discard_picture || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                    return None;
+                }
+                Some(f.complete_at)
+            }) {
                 continue;
             }
             let Some(result) = with_current_picture(detached, epoch, || {
