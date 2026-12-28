@@ -1426,6 +1426,128 @@ fn event_no_preserves_auto_accept_allow_but_removes_normal_listed_peer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn term_proxy_preserves_half_close_and_isolates_concurrent_exec() -> Result<()> {
+    use iroh::{RelayMode, endpoint::presets::Minimal};
+    use term::{INPUT_END, OUTPUT, READY, client::Transport, protocol::DATA};
+    use tokio::io::AsyncWriteExt;
+
+    let dir = temp_dir("term-proxy-concurrency");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    #[cfg(win_mac_desktop)]
+    { opts.manage_vdisplays = false; }
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let node = rt.block_on(Node::start(opts))?;
+    let old = node.request("term-proxy");
+    let old = old.strip_prefix("ok\t").context("legacy proxy endpoint")?;
+    let info = node.request("term-proxy\tcancel-exec");
+    let info = info.strip_prefix("ok\t").context("exec proxy endpoint")?;
+    assert!(info.strip_suffix("\tcancel-exec") == Some(old));
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let remote = Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+                .clear_ip_transports().bind_addr("127.0.0.1:0")?
+                .alpns(vec![term::ALPN.to_vec()]).bind().await?;
+            let id = remote.id();
+            node.sh.st.lock().unwrap().store.add(id).addrs = remote.bound_sockets();
+            let open = term::Open::basic(term::What::Exec, "echo hi".into(), String::new());
+
+            // The mock accepts only one QUIC connection for every exec below.
+            let (addr, token) = old.split_once('\t').unwrap();
+            let mut legacy = tokio::net::TcpStream::connect(addr).await?;
+            legacy.write_all(&term::decode_hex_32(token).unwrap()).await?;
+            legacy.write_all(id.as_bytes()).await?;
+            term::write_frame_io(&mut legacy, term::OPEN, &open.encode()).await?;
+            let conn = remote.accept().await.context("missing connection")?.await?;
+            let accept = || async {
+                let (mut tx, mut rx) = conn.accept_bi().await?;
+                // PROXY_EXEC is strictly local and must never reach a peer.
+                assert_eq!(term::read_frame(&mut rx).await?, Some((term::OPEN, open.encode())));
+                term::write_frame(&mut tx, READY, &[]).await?;
+                anyhow::Ok((tx, rx))
+            };
+            let (mut legacy_tx, mut legacy_rx) = accept().await?;
+            assert_eq!(term::read_frame_io(&mut legacy).await?, Some((READY, vec![])));
+            term::write_frame_io(&mut legacy, INPUT_END, &[]).await?;
+            legacy.shutdown().await?;
+            assert_eq!(term::read_frame(&mut legacy_rx).await?, Some((INPUT_END, vec![])));
+            assert_eq!(term::read_frame(&mut legacy_rx).await?, None);
+
+            // Abort a second, silent request without closing the first stream.
+            let (cancel, (cancel_tx, mut cancel_rx)) =
+                tokio::try_join!(term::client::connect_pooled_at(info, id, &open), accept())?;
+            let mut cancel = cancel.context("expected pooled exec")?;
+            cancel.write_frame(INPUT_END, &[]).await?;
+            assert_eq!(term::read_frame(&mut cancel_rx).await?, Some((INPUT_END, vec![])));
+            drop(cancel);
+            assert!(cancel_tx.stopped().await?.is_some());
+            term::write_frame(&mut legacy_tx, term::EXIT, &[0; 4]).await?;
+            legacy_tx.finish()?;
+            assert_eq!(term::read_frame_io(&mut legacy).await?, Some((term::EXIT, vec![0; 4])));
+
+            // A fast command may finish before the proxy forwards INPUT_END.
+            for _ in 0..5 {
+                let mut clients = tokio::task::JoinSet::new();
+                for _ in 0..16 {
+                    let (info, open) = (info.to_owned(), open.clone());
+                    clients.spawn(async move {
+                        let mut client = term::client::connect_pooled_at(&info, id, &open).await?.context("pooled exec")?;
+                        client.write_frame(INPUT_END, &[]).await?;
+                        assert_eq!(client.read_frame().await?, Some((OUTPUT, b"hi".to_vec())));
+                        assert_eq!(client.read_frame().await?, Some((term::EXIT, vec![0; 4])));
+                        client.close().await;
+                        anyhow::Ok(())
+                    });
+                }
+                for _ in 0..16 {
+                    let (mut tx, _rx) = accept().await?;
+                    term::write_frame(&mut tx, OUTPUT, b"hi").await?;
+                    term::write_frame(&mut tx, term::EXIT, &[0; 4]).await?;
+                    tx.finish()?;
+                }
+                while let Some(result) = clients.join_next().await { result??; }
+            }
+            assert!(conn.close_reason().is_none());
+
+            // WSL SSH owns a separate transport. A local FIN ends only its upload.
+            let ssh = term::Open::basic(term::What::WslSsh, String::new(), String::new());
+            let client = async {
+                let Some(Transport::Pooled(mut ssh)) = term::client::connect_pooled_at(old, id, &ssh).await? else {
+                    bail!("expected pooled SSH");
+                };
+                ssh.send.shutdown().await?;
+                assert_eq!(term::read_frame_io(&mut ssh.recv).await?, Some((DATA, b"tail".to_vec())));
+                assert_eq!(term::read_frame_io(&mut ssh.recv).await?, None);
+                anyhow::Ok(())
+            };
+            let host = async {
+                let ssh = remote.accept().await.context("missing SSH connection")?.await?;
+                let (mut tx, mut rx) = ssh.accept_bi().await?;
+                assert!(matches!(term::read_frame(&mut rx).await?, Some((term::OPEN, _))));
+                term::write_frame(&mut tx, DATA, b"rcy/wsl-frames/1").await?;
+                term::write_frame(&mut tx, READY, rc_proto::extensions::WSL_READY).await?;
+                assert_eq!(term::read_frame(&mut rx).await?, Some((DATA, vec![])));
+                assert_eq!(term::read_frame(&mut rx).await?, None);
+                term::write_frame(&mut tx, DATA, b"tail").await?;
+                tx.finish()?;
+                tx.stopped().await?;
+                anyhow::Ok(())
+            };
+            tokio::try_join!(client, host)?;
+            remote.close().await;
+            anyhow::Ok(())
+        }).await?
+    })?;
+    rt.block_on(node.stop());
+    drop((node, rt));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn agent_cli_v2_pooled_multistream_e2e() {
@@ -1482,17 +1604,19 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     let (proxy_addr, tok_hex) = rest.split_once('\t').unwrap();
     let token = term::decode_hex_32(tok_hex).unwrap();
 
+    let open_via_proxy = |open: term::Open| async move {
+        let mut tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        tcp.write_all(&token).await.unwrap();
+        tcp.write_all(host_id.as_bytes()).await.unwrap();
+        let kind = if open.what == term::What::Exec { term::protocol::PROXY_EXEC } else { term::OPEN };
+        term::write_frame_io(&mut tcp, kind, &open.encode()).await.unwrap();
+        let ready = term::read_frame_io(&mut tcp).await.unwrap().expect("READY");
+        assert_eq!(ready, (term::READY, term::READY_V2.to_vec()));
+        tcp
+    };
     let run_via_proxy = |open: term::Open, script: Option<Vec<u8>>| {
-        let proxy_addr = proxy_addr.to_string();
-        rt.block_on(async move {
-            let stream = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
-            let (mut r, mut w) = stream.into_split();
-            w.write_all(&token).await.unwrap();
-            w.write_all(host_id.as_bytes()).await.unwrap();
-            term::write_frame_io(&mut w, term::OPEN, &open.encode()).await.unwrap();
-            let (k, ready_payload) = term::read_frame_io(&mut r).await.unwrap().unwrap();
-            assert_eq!(k, term::READY);
-            assert_eq!(ready_payload, term::READY_V2);
+        rt.block_on(async {
+            let (mut r, mut w) = open_via_proxy(open).await.into_split();
             if let Some(bytes) = script {
                 for chunk in bytes.chunks(64 * 1024) {
                     term::write_frame_io(&mut w, term::SCRIPT, chunk).await.unwrap();
@@ -1663,6 +1787,85 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     assert!(audit_lines.len() >= 5, "expected >=5 audit lines, got {}", audit_lines.len());
     let last: serde_json::Value = serde_json::from_str(audit_lines.last().unwrap()).unwrap();
     assert_eq!(last["what"], "Gui");
+
+    // Cancel A with B still waiting for stdin on the same pooled connection.
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let entry = ctrl_node.sh.term_pool.lock().unwrap()[&(host_id, TermScope::Terminal)].clone();
+            let conn = entry.conn.lock().await.as_ref().unwrap().clone();
+            assert_eq!(conn.stable_id(), pooled_id_1);
+            let mut b = open_via_proxy(term::Open::basic(
+                term::What::Exec,
+                "[Console]::Out.Write([Console]::In.ReadToEnd())".into(),
+                String::new(),
+            ))
+            .await;
+            term::write_frame_io(&mut b, term::protocol::INPUT, b"stdin-survived").await.unwrap();
+
+            let mut a = open_via_proxy(term::Open::basic(
+                term::What::Exec,
+                concat!(
+                    "[void][Console]::In.ReadToEnd(); ",
+                    "$child = Start-Process powershell.exe -NoNewWindow -PassThru ",
+                    "-ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 30'; ",
+                    "[Console]::WriteLine(\"$PID $($child.Id)\"); Start-Sleep -Seconds 30"
+                )
+                .into(),
+                String::new(),
+            ))
+            .await;
+            term::write_frame_io(&mut a, term::INPUT_END, &[]).await.unwrap();
+            let mut pids = Vec::new();
+            while !pids.contains(&b'\n') {
+                let (k, p) = term::read_frame_io(&mut a).await.unwrap().expect("process IDs");
+                assert_eq!(k, term::OUTPUT, "{}", String::from_utf8_lossy(&p));
+                pids.extend(p);
+            }
+            let pids: Vec<_> = std::str::from_utf8(&pids).unwrap().split_whitespace().collect();
+            assert_eq!(pids.len(), 2);
+            assert_ne!(pids[0], pids[1]);
+            assert!(pids.iter().all(|pid| super::state::process_alive(pid)));
+            assert_eq!(host_node.sh.st.lock().unwrap().active_terms, 2);
+
+            drop(a); // The local CLI disappears, without half-closing after INPUT_END.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while host_node.sh.st.lock().unwrap().active_terms != 1
+                    || pids.iter().any(|pid| super::state::process_alive(pid))
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("A's process tree and hosting use must end promptly");
+            assert!(conn.close_reason().is_none());
+
+            // B sees a normal stdin EOF even though the TCP write half stays open.
+            term::write_frame_io(&mut b, term::INPUT_END, &[]).await.unwrap();
+            let mut stdout = Vec::new();
+            loop {
+                let (k, p) = term::read_frame_io(&mut b).await.unwrap().expect("B's stdout/EXIT");
+                match k {
+                    term::OUTPUT => stdout.extend(p),
+                    term::EXIT => {
+                        assert_eq!(term::Fields::new(&p).u32().unwrap(), 0);
+                        break;
+                    }
+                    _ => panic!("unexpected frame {k}: {}", String::from_utf8_lossy(&p)),
+                }
+            }
+            assert_eq!(stdout, b"stdin-survived");
+        })
+        .await
+        .expect("concurrent pooled CLI streams");
+    });
+    let mut next = term::Open::basic(term::What::Exec, "echo after-abort".into(), String::new());
+    next.shell = crate::term_proc::ShellKind::Cmd;
+    let (code, timed_out, stdout, _) = run_via_proxy(next, None);
+    assert!(code == 0 && !timed_out && stdout.contains("after-abort"));
+    let entry = ctrl_node.sh.term_pool.lock().unwrap()[&(host_id, TermScope::Terminal)].clone();
+    rt.block_on(async {
+        assert_eq!(entry.conn.lock().await.as_ref().unwrap().stable_id(), pooled_id_1);
+    });
 
     rt.block_on(ctrl_node.stop());
     rt.block_on(host_node.stop());

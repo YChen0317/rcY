@@ -36,6 +36,9 @@ pub const DONE: u8 = 35;
 /// Local node -> CLI only. A remote QUIC close during admission, as a BE u32.
 /// Distinct from an ERROR dialing a stale route, which may allow a direct retry.
 pub(crate) const PROXY_REJECTED: u8 = 36;
+/// Local CLI -> node only. Like OPEN for exec, but TCP EOF cancels this
+/// stream. Older CLIs half-close immediately after INPUT_END to await EXIT.
+pub(crate) const PROXY_EXEC: u8 = 37;
 
 /// `READY` payload sent by v2 hosts (v1 hosts send an empty payload).
 pub const READY_V2: &[u8] = b"v2";

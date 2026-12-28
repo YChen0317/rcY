@@ -489,7 +489,12 @@ impl Node {
             "term-proxy" => {
                 // Reading a local transport handle does not change the device list.
                 notify = false;
-                self.ensure_term_proxy()
+                self.ensure_term_proxy().map(|mut info| {
+                    if f.get(1) == Some(&"cancel-exec") {
+                        info.push_str("\tcancel-exec");
+                    }
+                    info
+                })
             },
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {

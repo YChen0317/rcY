@@ -208,23 +208,15 @@ impl Transport {
         }
     }
 
-    pub async fn finish_send(&mut self) {
-        match self {
-            Transport::Direct(s) => {
-                let _ = s.send.finish();
-            }
-            Transport::Pooled(s) => {
-                use tokio::io::AsyncWriteExt;
-                let _ = s.send.shutdown().await;
-            }
-        }
-    }
-
     pub async fn close(self) {
+        use tokio::io::AsyncWriteExt;
         match self {
             Transport::Direct(s) => bye(&s.conn, &s.ep).await,
-            // Dropping the local TCP stream closes only this bi-stream; the node keeps the QUIC connection pooled.
-            Transport::Pooled(_) => {}
+            // Half-close write side before dropping so the local proxy sees a clean FIN
+            // instead of an abrupt close; the node keeps the QUIC connection pooled.
+            Transport::Pooled(mut s) => {
+                let _ = s.send.shutdown().await;
+            }
         }
     }
 }
@@ -249,10 +241,21 @@ pub(super) async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Res
     {
         return Ok(None);
     }
-    let Ok(info) = ask("term-proxy") else {
+    // Older nodes ignore the optional request field and expect a plain OPEN.
+    let query = if open.what == What::Exec { "term-proxy\tcancel-exec" } else { "term-proxy" };
+    let Ok(info) = ask(query) else {
         return Ok(None);
     };
-    let Some((addr_str, token_hex)) = info.trim().split_once('\t') else {
+    connect_pooled_at(&info, id, open).await
+}
+
+pub(crate) async fn connect_pooled_at(info: &str, id: iroh::EndpointId, open: &Open) -> Result<Option<Transport>> {
+    let info = info.trim();
+    let (info, cancel_exec) = match info.strip_suffix("\tcancel-exec") {
+        Some(endpoint) if open.what == What::Exec => (endpoint, true),
+        _ => (info, false),
+    };
+    let Some((addr_str, token_hex)) = info.split_once('\t') else {
         return Ok(None);
     };
     let Some(token) = decode_hex_32(token_hex) else {
@@ -262,7 +265,7 @@ pub(super) async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Res
         Ok(s) => s,
         Err(_) => return Ok(None),
     };
-    open_pooled(stream, &token, id, open).await
+    open_pooled(stream, &token, id, open, cancel_exec).await
 }
 
 async fn open_pooled(
@@ -270,6 +273,7 @@ async fn open_pooled(
     token: &[u8; 32],
     id: iroh::EndpointId,
     open: &Open,
+    cancel_exec: bool,
 ) -> Result<Option<Transport>> {
     use tokio::io::AsyncWriteExt;
     let _ = stream.set_nodelay(true);
@@ -286,7 +290,8 @@ async fn open_pooled(
         } else {
             open.encode()
         };
-        write_frame_io(&mut send, OPEN, &payload).await
+        let kind = if cancel_exec { super::protocol::PROXY_EXEC } else { OPEN };
+        write_frame_io(&mut send, kind, &payload).await
     }
     .await;
     if let Err(e) = start {
@@ -674,7 +679,7 @@ mod tests {
                 assert!(matches!(read_frame_io(&mut peer).await?, Some((OPEN, _))));
                 write_frame_io(&mut peer, super::super::protocol::PROXY_REJECTED, &code.to_be_bytes()).await
             };
-            let (result, served) = tokio::join!(open_pooled(stream, &[1; 32], id, &open), lobby);
+            let (result, served) = tokio::join!(open_pooled(stream, &[1; 32], id, &open, false), lobby);
             served?;
             assert_eq!(result.err().unwrap().to_string(), net::close_text(code));
         }
@@ -708,7 +713,7 @@ mod tests {
                 anyhow::Ok(())
             };
             let (result, served) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(open_pooled(stream, &[1; 32], id, &open), lobby)
+                tokio::join!(open_pooled(stream, &[1; 32], id, &open, false), lobby)
             }).await?;
             served?;
             assert!(open.text.is_empty(), "a direct retry must remain raw");
