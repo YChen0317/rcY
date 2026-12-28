@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use iroh::{Endpoint, EndpointId, RelayUrl, SecretKey, endpoint::Connection};
+use iroh::{Endpoint, EndpointId, RelayUrl, SecretKey, Watcher, endpoint::Connection};
 use rc_ident::{
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
@@ -3026,17 +3026,13 @@ async fn keep_loop(inner: Arc<Inner>) {
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
             continue;
         };
-        let home = ep.addr().relay_urls().next().cloned();
         let mut dial = Vec::new();
         let target = desktop.borrow().filter(|s| s.active).map(|s| s.target);
         let check_all = target.is_none() || Instant::now() >= other_due;
         if check_all { other_due = Instant::now() + OTHER_PEER_INTERVAL; }
         {
             let st = inner.store.lock().unwrap();
-            let own = st.own_relay_urls();
-            let at_own = home
-                .as_ref()
-                .is_some_and(|h| own.iter().any(|o| net_util::same_relay(o, h)));
+            let at_own = connected_to_own(&ep, &st.own_relay_urls());
             let mut peers = inner.peers.lock().unwrap();
             let now = Instant::now();
             for (id, p) in peers.iter_mut() {
@@ -3244,9 +3240,13 @@ async fn probe_relay_group(g: Vec<RelayUrl>, cur: &RelayUrl) -> (Option<RelayUrl
     (winner, current == Some(false))
 }
 
+fn connected_to_own(ep: &Endpoint, urls: &[RelayUrl]) -> bool {
+    ep.connected_relays().iter().any(|h| urls.iter().any(|u| net_util::same_relay(u, h)))
+}
+
 /// Temporarily adds public relays to the lobby endpoint when all own relays
 /// have been unreachable for `FALLBACK_AFTER`, and removes them once any own
-/// relay answers again (matching Windows `fallback_loop`). While the endpoint
+/// relay reconnects (matching Windows `fallback_loop`). While the endpoint
 /// is at none of its own relays, each one is asked at all its addresses, and
 /// one answering at another address than the one in use (an IPv6 address on
 /// IPv4-only Wi-Fi) moves there, as on Windows.
@@ -3288,12 +3288,8 @@ async fn fallback_loop(inner: Arc<Inner>) {
             continue;
         };
         let fallback = inner.fallback.load(Ordering::SeqCst);
-        let own_urls = own_map_urls(&inner);
-        let on_own = ep
-            .addr()
-            .relay_urls()
-            .any(|h| own_urls.iter().any(|o| net_util::same_relay(o, h)));
-        if on_own && !fallback {
+        let on_own = || connected_to_own(&ep, &own_map_urls(&inner));
+        if !fallback && on_own() {
             down_since = None;
             pending.clear();
             continue;
@@ -3307,20 +3303,17 @@ async fn fallback_loop(inner: Arc<Inner>) {
             probes.spawn(async move {
                 let key = g[0].to_string();
                 let (winner, dead) = probe_relay_group(g, &cur).await;
-                let up = winner.is_some();
                 let alternative = winner.filter(|url| url != &cur).map(|url| (cur, url, dead));
-                (key, up, alternative)
+                (key, alternative)
             });
         }
-        let mut any_up = false;
         let mut moved = Vec::new();
         pending.retain(|key, _| groups.iter().any(|g| g[0].to_string() == *key));
         while let Some(res) = probes.join_next().await {
-            let Ok((key, up, alternative)) = res else {
+            let Ok((key, alternative)) = res else {
                 pending.clear();
                 continue;
             };
-            any_up |= up;
             if let Some((cur, at)) = relay_switch(&mut pending, &key, alternative) {
                 moved.push((key, cur, at));
             }
@@ -3340,10 +3333,10 @@ async fn fallback_loop(inner: Arc<Inner>) {
             ep.remove_relay(&cur).await;
             ep.insert_relay(at.clone(), Arc::new(iroh::RelayConfig::from(at).keep_connected())).await;
         }
-        if any_up {
+        if on_own() {
             down_since = None;
             if fallback {
-                tracing::info!("an own relay answers again: removing temporary public relays");
+                tracing::info!("an own relay reconnected: removing temporary public relays");
                 for u in net_util::public_relays() {
                     ep.remove_relay(&u).await;
                 }
@@ -3686,10 +3679,9 @@ fn home_str_for(inner: &Inner, ep: Option<&Endpoint>) -> String {
     if !own.is_empty() {
         net_util::url_list(&own)
     } else if let Some(ep) = ep {
-        ep.addr()
-            .relay_urls()
-            .next()
-            .map(ToString::to_string)
+        ep.home_relay_status().get().into_iter()
+            .find(|s| s.is_connected())
+            .map(|s| s.url().to_string())
             .unwrap_or_default()
     } else {
         String::new()

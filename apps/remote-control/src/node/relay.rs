@@ -570,9 +570,8 @@ fn advertised_home_survives_the_code_limit_and_respects_public_policy() {
 /// The endpoint stays at every own relay. Every `RELAY_PROBE_EVERY` each one
 /// is asked for its round trip (shown in the lobby; the primary one not
 /// answering is shown as such, with the relay carrying the data meanwhile).
-/// When none answers for `FALLBACK_AFTER`, the public relays help (if
-/// allowed), so devices still meet and find a direct way; video stays off
-/// them as always. They leave again once an own relay answers.
+/// When none is connected for `FALLBACK_AFTER`, public relays help (if
+/// allowed) until an own relay reconnects. A probe alone cannot carry traffic.
 pub(super) async fn fallback_loop(sh: Arc<Shared>) {
     const FAIL_RESYNC_COOLDOWN: Duration = Duration::from_secs(15);
     let mut down_since: Option<Instant> = None;
@@ -634,7 +633,6 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             seen.insert(k, v);
         }
         pending_switch.retain(|k, _| seen.contains_key(k));
-        let any_up = seen.values().any(Option::is_some);
         let mut resync_relays: Vec<Vec<RelayUrl>> = Vec::new();
         let (map_changed, healthy) = {
             let mut st = sh.st.lock().unwrap();
@@ -679,7 +677,9 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
                 log!("relay {key}: switching endpoint address {cur} -> {winner}");
                 st.relay_active.insert(key, winner);
             }
-            let fallback = if any_up || !st.settings.public_relays {
+            let on_own = sh.ep().connected_relays().iter().any(|h| groups.iter()
+                .any(|g| rc_node::peer_book::active_url(g, &st.relay_active).as_ref() == Some(h)));
+            let fallback = if on_own || !st.settings.public_relays {
                 down_since = None;
                 false
             } else {
@@ -693,7 +693,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             if changed || was != st.relay_up.values().map(Option::is_some).collect::<Vec<_>>() {
                 sh.changed();
             }
-            let healthy = !changed && pending_switch.is_empty() && st.relay_up.iter().all(|(key, up)|
+            let healthy = (on_own || !st.settings.public_relays) && !changed && pending_switch.is_empty() && st.relay_up.iter().all(|(key, up)|
                 up.is_some() && st.relay_ok.get(key) != Some(&false));
             (changed, healthy)
         };
@@ -754,7 +754,7 @@ pub(super) async fn keep_loop(sh: Arc<Shared>) {
         {
             let mut guard = sh.st.lock().unwrap();
             let St { settings, store, peers, .. } = &mut *guard;
-            let at_own = net::home_relay(&ep).is_some_and(|h| rc_node::peer_book::group_of(&settings.relays, &h).is_some());
+            let at_own = ep.connected_relays().iter().any(|h| rc_node::peer_book::group_of(&settings.relays, h).is_some());
             for (id, p) in peers.iter_mut() {
                 let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
                 let want = main.filter(|_| !at_own).and_then(|c| {

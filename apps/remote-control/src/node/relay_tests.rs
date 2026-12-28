@@ -34,6 +34,42 @@ fn welcome() -> Msg {
 enum Reply { Accept, Refuse, Superseded, Forgotten, ExpiredLanForgotten, SupersededForgotten }
 
 #[tokio::test]
+async fn connected_relays_track_a_kept_non_home_and_its_disconnect() -> Result<()> {
+    let start = || async {
+        let mut config = ServerConfig::default();
+        config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+        let server = Server::spawn(config).await?;
+        let url: RelayUrl = format!("http://{}/", server.http_addr().unwrap()).parse()?;
+        anyhow::Ok((server, url))
+    };
+    let ((a, first), (b, second)) = tokio::try_join!(start(), start())?;
+    let relays = [first.clone(), second.clone()].map(|url| iroh::RelayConfig::from(url).keep_connected());
+    let ep = Endpoint::builder(Minimal).clear_ip_transports()
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter(relays))).bind().await?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        ep.online().await;
+        while ep.connected_relays().len() != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await?;
+    let home = net::home_relay(&ep).context("connected home")?;
+    let (keep, stop) = if home == first { (a, b) } else {
+        assert_eq!(home, second);
+        (b, a)
+    };
+    stop.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ep.connected_relays() != [home.clone()] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await?;
+    assert_eq!(net::home_relay(&ep), Some(home));
+    ep.close().await;
+    keep.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn established_public_meet_recovers_over_fresh_lan() -> Result<()> {
     run("public-lan-upgrade", Reply::Accept).await
 }
