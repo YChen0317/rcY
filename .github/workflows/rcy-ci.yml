@@ -54,6 +54,8 @@ jobs:
       - run: python3 tools/plugins.py check
       - run: cargo test --locked -p rcy-kvm-plugin -p rcy-ssh-plugin -p rcy-files-plugin
       - run: cargo test --locked -p rc-proto --test crate_dag
+      - run: cargo test --locked -p rc-net --lib -- fast_acks quic_multipath_hot_migrates
+      - run: cargo test --locked -p rc-viewer --test queued_repair
       - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
       - run: cargo check --locked -p remote-control --no-default-features
       - run: cargo test --locked -p remote-control --no-default-features
@@ -76,7 +78,7 @@ jobs:
             files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::host::tests lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::wallpaper lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \
-            video_tx:: video_rx:: pipeline_core:: wgc:: \
+            video_tx:: video_rx:: pipeline_core:: streaming_boost:: wgc:: \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
             term_proc::tests::checked_output term_proc::tests::sync_logon_probe window::input::tests window::proc::ime_ window::notice::notice_lines \

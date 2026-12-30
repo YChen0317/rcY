@@ -388,6 +388,7 @@ async fn run_reader(
                 }
             }
             Sample::Complete(frame) => crate::trace::mark(frame, "complete", None),
+            Sample::Resend(frame) => crate::trace::mark(frame, "resend", None),
             Sample::Picture { frame, host_us, bytes, recovered } => {
                 if crate::trace::on() {
                     crate::trace::value(frame, "host_us", host_us as i64);
