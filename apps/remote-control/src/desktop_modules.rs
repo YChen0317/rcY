@@ -90,6 +90,8 @@ mod qsv;
 mod quality;
 #[cfg(windows)]
 mod snapshot;
+#[cfg(windows)]
+mod streaming_boost;
 #[cfg_attr(target_os = "macos", path = "mac/toolbar.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/toolbar.rs")]
 mod toolbar;
