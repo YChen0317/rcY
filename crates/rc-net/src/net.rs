@@ -9,7 +9,7 @@ use std::{
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayUrl, TransportAddr,
-    endpoint::{ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, IdleTimeout, QuicTransportConfig},
+    endpoint::{AckFrequencyConfig, ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, IdleTimeout, QuicTransportConfig},
 };
 
 pub use iroh::endpoint::PathId;
@@ -243,7 +243,14 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 
 fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
+    // noq only requests this from peers advertising min_ack_delay. Threshold
+    // zero asks for an immediate ACK on existing paths. Paths opened later
+    // start with the default threshold but share the connection's delay cap.
+    let mut ack = AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(0u32.into())
+        .max_ack_delay(Some(Duration::from_millis(2)));
     QuicTransportConfig::builder()
+        .ack_frequency_config(Some(ack))
         .initial_rtt(Duration::from_millis(150))
         .congestion_controller_factory(Arc::new(WirelessBbr3Config::default()))
         .datagram_send_buffer_size(SEND_BUFFER)
@@ -1025,23 +1032,51 @@ mod tests {
     }
 
     #[test]
-    fn session_and_lobby_transports_use_wireless_bbr3() {
+    fn session_and_lobby_transports_negotiate_fast_acks_with_wireless_bbr3() {
+        check_transport_pair(true, true);
+    }
+
+    #[test]
+    fn fast_acks_interoperate_with_peers_using_default_ack_policy() {
+        // Earlier rcY builds support the extension but never request a change themselves.
+        check_transport_pair(true, false);
+        check_transport_pair(false, true);
+    }
+
+    fn check_transport_pair(client_requests: bool, server_requests: bool) {
         use iroh::endpoint::{RelayMode, presets};
         use crate::cc::WirelessBbr3;
 
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let builder = || Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
                 .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
-            let session = builder().transport_config(transport_config()).bind().await.unwrap();
-            let lobby = builder().transport_config(meet_transport_config())
-                .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+            let client = if client_requests { transport_config() } else { QuicTransportConfig::default() };
+            let server = if server_requests { meet_transport_config() } else { QuicTransportConfig::default() };
+            let session = builder().transport_config(client).bind().await.unwrap();
+            let lobby = builder().transport_config(server).alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
             let addr = EndpointAddr::new(lobby.id()).with_ip_addr(lobby.bound_sockets()[0]);
             let (outgoing, incoming) = tokio::join!(session.connect(addr, ALPN), async {
                 lobby.accept().await.unwrap().await.unwrap()
             });
-            for conn in [outgoing.unwrap(), incoming] {
-                let controller = conn.congestion_state(PathId::ZERO).unwrap();
-                assert!(controller.into_any().is::<WirelessBbr3>());
+            let outgoing = outgoing.unwrap();
+            for (sender, receiver, requests) in [
+                (&outgoing, &incoming, client_requests),
+                (&incoming, &outgoing, server_requests),
+            ] {
+                // A completed one-byte stream proves receipt and acknowledgement over multipath.
+                let mut stream = sender.open_uni().await.unwrap();
+                stream.write_all(b"x").await.unwrap();
+                stream.finish().unwrap();
+                let mut recv = receiver.accept_uni().await.unwrap();
+                assert_eq!(recv.read_to_end(1).await.unwrap(), b"x");
+                assert!(stream.stopped().await.unwrap().is_none());
+                assert!(sender.stats().frame_rx.path_acks > 0);
+                assert_eq!(receiver.stats().frame_rx.ack_frequency > 0, requests);
+                if requests {
+                    let controller = sender.congestion_state(PathId::ZERO).unwrap();
+                    let bbr = controller.into_any().downcast::<WirelessBbr3>().unwrap();
+                    assert_eq!(bbr.ack_frequency, Some((0, Duration::from_millis(2))));
+                }
             }
         });
     }
