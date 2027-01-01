@@ -712,11 +712,15 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let caps = caps & !crate::proto::CAN_LOCK_KEYS;
         let (_, mut initial_caps) = watch::channel(caps);
         #[cfg(windows)]
-        let hello_quality = if init_path == net::PathKind::Direct
-            && rc_net::net::direct_addr(&conn).is_some_and(|a| net::is_lan(a.ip()))
-        {
-            crate::quality::current().initial_lan_quality(hello_quality, init_rtt_ms)
-        } else { hello_quality };
+        let hello_quality = {
+            // The selected path can change while probing the decoder. Read its
+            // address and measured RTT together just before sending Hello.
+            let lan_rtt = conn.paths().iter().find_map(|path| match path.remote_addr() {
+                iroh::TransportAddr::Ip(addr) if path.is_selected() && net::is_lan(addr.ip()) => path.stats().min_rtt,
+                _ => None,
+            });
+            crate::quality::current().initial_lan_quality(hello_quality, lan_rtt)
+        };
         let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
         log!("viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",

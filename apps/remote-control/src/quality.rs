@@ -14,6 +14,8 @@
 //! host sends no more frames than its own screen shows.
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+#[cfg(windows)]
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(windows)]
@@ -902,13 +904,13 @@ impl QualitySession {
     }
 
     #[cfg(windows)]
-    pub(crate) fn initial_lan_quality(&self, q: Quality, rtt_ms: f64) -> Quality {
-        // At high refresh rates a large initial key can fill the link
-        // before there is any playback feedback. Only start smaller on
-        // automatic large displays if the LAN handshake already took
-        // longer than a frame. Manual choices take precedence.
+    pub(crate) fn initial_lan_quality(&self, q: Quality, min_rtt: Option<Duration>) -> Quality {
+        // Only limit an automatic high-refresh start if even the fastest
+        // measured round trip takes a frame. QUIC starts with an estimate.
+        let Some(rtt) = min_rtt else { return q };
+        let rtt_ms = rtt.as_secs_f64() * 1000.0;
         if !q.auto_fps || q.fps < 100 || q.fit_w.min(q.fit_h) < 1440 || q.short != 0
-            || q.kbps != 0 || q.yuv444 || !rtt_ms.is_finite() || rtt_ms * f64::from(q.fps) < 1000.0
+            || q.kbps != 0 || q.yuv444 || rtt_ms * f64::from(q.fps) < 1000.0
         {
             return q;
         }
@@ -1203,20 +1205,22 @@ mod tests {
         let screen = Screen { size: (2560, 1600), hz: 165, dpi_percent: 150 };
         session.follow_screen(screen);
         let q = session.choice().quality(screen);
-        for rtt in [0.0, 1.0, 6.0, f64::NAN] {
-            assert_eq!(session.initial_lan_quality(q, rtt), q);
+        for ms in [None, Some(0), Some(1), Some(2), Some(6)] {
+            assert_eq!(session.initial_lan_quality(q, ms.map(Duration::from_millis)), q);
         }
+        assert!(!session.state.lock().unwrap().as_ref().unwrap().network.limited);
         for manual in [
             Quality { auto_fps: false, ..q }, Quality { fps: 60, ..q },
             Quality { fit_h: 1080, ..q }, Quality { short: 1440, ..q },
             Quality { yuv444: true, ..q }, Quality { kbps: 5000, ..q },
         ] {
-            assert_eq!(session.initial_lan_quality(manual, 25.0), manual);
+            assert_eq!(session.initial_lan_quality(manual, Some(Duration::from_millis(25))), manual);
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         session.connect(tx);
-        for size in [(1728, 1080), (1280, 720)] {
-            assert_eq!(session.initial_lan_quality(q, 25.0), Quality { short: 1080, kbps: 10_000, ..q });
+        for (size, ms) in [((1728, 1080), 25), ((1280, 720), 150)] {
+            let initial = session.initial_lan_quality(q, Some(Duration::from_millis(ms)));
+            assert_eq!(initial, Quality { short: 1080, kbps: 10_000, ..q });
             session.set_streaming(size, Streaming { fps: 60, max_kbps: 10_000, ..Default::default() });
             let idle = PlaybackSample { sent: 0, ready: 0, shown: 0, lost: false, gap_ms: 0.0,
                 rtt_ms: 8.0, input_p95_ms: 10.0 };
@@ -1260,7 +1264,7 @@ mod tests {
         let q = session.choice().quality(screen);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         session.connect(tx);
-        assert_eq!(session.initial_lan_quality(q, 25.0).kbps, 10_000);
+        assert_eq!(session.initial_lan_quality(q, Some(Duration::from_millis(25))).kbps, 10_000);
         let stream = Streaming { fps: 120, max_kbps: 10_000, ..Default::default() };
         // No-display placeholders do not establish the negotiated size.
         session.set_streaming((1280, 720), Streaming::default());
