@@ -815,6 +815,11 @@ impl RttEstimator {
         self.min
     }
 
+    /// Exclude initial estimates, including ones learned from PATH_RESPONSE.
+    pub(crate) fn measured_min(&self) -> Option<Duration> {
+        self.smoothed.map(|_| self.min)
+    }
+
     /// PTO computed as described in RFC9002#6.2.1.
     pub(crate) fn pto_base(&self) -> Duration {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)

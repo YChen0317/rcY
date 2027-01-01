@@ -11,6 +11,7 @@
 | `src/congestion/bbr3/mod.rs` | 用首个非零 ACK 往返时间校准启动速率。结束上一轮应用受限状态后，独立判断是否进入下一轮。回归覆盖零时长样本和三分钟心跳后恢复发送。见 [#800](https://github.com/n0-computer/noq/issues/800)、[#852](https://github.com/n0-computer/noq/issues/852)、[#873](https://github.com/n0-computer/noq/issues/873)、[#936](https://github.com/n0-computer/noq/pull/936)。 |
 | `src/connection/pacing.rs` | 显式速率与窗口模式都只在上次被限速、32 ms 内再次轮询时允许补发，最多 256 个 MTU。后续轮询不延长补偿，速率参数变化时裁剪余额。正常突发目标仍为 2 ms。测试覆盖 15.625 ms 定时器、空闲和降速。见 [#882](https://github.com/n0-computer/noq/issues/882)、[#939](https://github.com/n0-computer/noq/issues/939)。 |
 | `src/connection/ack_frequency.rs`、`src/connection/mod.rs`、`src/connection/spaces.rs` | 记录已发送和已接受的 `ACK_FREQUENCY` 参数。发帧时通知全部已有路径的拥塞控制器，新建多路径时继承阈值、重排阈值与拥塞参数；`poll_transmit` 改用 `|=` 保留丢包重传标记。回归覆盖后建路径立即确认及丢包重传。 |
+| `src/connection/paths.rs`、`src/connection/stats.rs`、`src/connection/mod.rs`、`src/tests/mod.rs` | [#41](https://github.com/YChen0317/rcY/issues/41) 在 `PathStats.min_rtt` 提供 ACK 实测的最小 RTT，首次采样前为 `None`。握手测试覆盖 2 ms 局域网和恰好等于初始估计的 150 ms 路径。 |
 | `src/config/transport.rs` | 清理一行上游文档注释末尾的空格。 |
 
 保留 iroh 的 500 ms 会话探活。rc-net 在 1.5 秒内未见回包时把路径视为过期，iroh 客户端在 2 秒后可关闭失活路径。降低频率会减少故障切换前的探测机会。
