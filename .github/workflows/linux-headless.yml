@@ -82,7 +82,8 @@ jobs:
           chmod +x bin/remote-control
           sudo unshare --net -- bash -ec '
             ip link set lo up
-            exec runuser -u "$SUDO_USER" -- python3 -I .github/scripts/smoke-linux-headless.py bin/remote-control
+            ip addr add 10.255.255.1/32 dev lo
+            exec runuser -u "$SUDO_USER" -- python3 -I .github/scripts/smoke-linux-headless.py bin/remote-control 10.255.255.1
           '
       - name: Smoke on isolated AlmaLinux 8 loopback
         if: matrix.os == 'almalinux:8'
@@ -92,5 +93,9 @@ jobs:
           FROM almalinux:8
           RUN dnf install -y python39 libgcc
           IMAGE
-          docker run --rm --network none --user nobody -v "$PWD:/src:ro" -w /src \
-            rc-alma-smoke python3.9 -I .github/scripts/smoke-linux-headless.py bin/remote-control
+          # Configure only the isolated loopback from the runner. The container stays unprivileged.
+          cid=$(docker run -d --rm --network none --user nobody -v "$PWD:/src:ro" -w /src rc-alma-smoke sleep 480)
+          trap 'docker stop -t 1 "$cid" >/dev/null' EXIT
+          pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
+          sudo nsenter -t "$pid" -n ip addr add 10.255.255.1/32 dev lo
+          docker exec --user nobody "$cid" python3.9 -I .github/scripts/smoke-linux-headless.py bin/remote-control 10.255.255.1
