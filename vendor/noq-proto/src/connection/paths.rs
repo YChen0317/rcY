@@ -825,8 +825,8 @@ impl RttEstimator {
         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
     }
 
-    /// Records an RTT sample.
-    pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) {
+    /// Records an RTT sample and returns the value used for smoothing.
+    pub(crate) fn update(&mut self, ack_delay: Duration, rtt: Duration) -> Duration {
         self.latest = rtt;
         // https://www.rfc-editor.org/rfc/rfc9002.html#section-5.2-3:
         // min_rtt does not adjust for ack_delay to avoid underestimating.
@@ -841,10 +841,12 @@ impl RttEstimator {
             let var_sample = smoothed.abs_diff(adjusted_rtt);
             self.var = (3 * self.var + var_sample) / 4;
             self.smoothed = Some((7 * smoothed + adjusted_rtt) / 8);
+            adjusted_rtt
         } else {
             self.smoothed = Some(self.latest);
             self.var = self.latest / 2;
             self.min = self.latest;
+            self.latest
         }
     }
 }
@@ -1194,6 +1196,17 @@ impl core::ops::BitOrAssign for PathRetransmits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ack_delay_adjusted_sample_precedes_smoothing() {
+        let ms = Duration::from_millis;
+        let mut rtt = RttEstimator::new(ms(150));
+        assert_eq!(rtt.update(ms(0), ms(2)), ms(2));
+        assert_eq!(rtt.update(ms(2), ms(7)), ms(5));
+        assert!(rtt.get() < ms(3));
+        // Subtracting the reported delay would undercut the measured minimum.
+        assert_eq!(rtt.update(ms(2), ms(3)), ms(3));
+    }
 
     #[test]
     fn test_path_id_saturating_add() {

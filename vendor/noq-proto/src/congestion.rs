@@ -57,6 +57,10 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     ) {
     }
 
+    /// A fresh RTT sample, adjusted for ACK delay, and the updated smoothed RTT.
+    /// Called once per measurement after the ACK batch and before loss detection.
+    fn on_rtt_update(&mut self, _now: Instant, _sample: Duration, _smoothed: Duration) {}
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
@@ -103,6 +107,11 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
         ack_eliciting_threshold: u64,
         requested_max_ack_delay: Duration,
     ) {
+    }
+
+    /// Whether an RTT probe is waiting for in-flight bytes to drain.
+    fn probe_rtt_needs_drain(&self) -> bool {
+        false
     }
 
     /// Number of ack-eliciting bytes that may be in flight

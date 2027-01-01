@@ -3133,7 +3133,10 @@ impl Connection {
             let next_pn = self.spaces[space].for_path(path).next_packet_number;
             let path_data = self.path_data_mut(path);
             // TODO(@divma): should be a method of path, should be contained in a single place
-            path_data.rtt.update(ack_delay, rtt);
+            let sample = path_data.rtt.update(ack_delay, rtt);
+            path_data
+                .congestion
+                .on_rtt_update(now, sample, path_data.rtt.get());
             if path_data.first_packet_after_rtt_sample.is_none() {
                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
             }

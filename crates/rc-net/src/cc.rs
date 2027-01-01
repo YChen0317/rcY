@@ -12,7 +12,8 @@
 //!    persistent congestion, or >=10% policer loss) always passes through unchanged.
 //! 2. Uncongested floor: when the path is not congested (and not inside a brief
 //!    `ProbeRTT` drain window), keep `cwnd` and `pacing_rate` above a modest floor
-//!    (2 Mbps pacing, ~32–96 KB window) without inflating `bandwidth_estimate`, so
+//!    (2 Mbps pacing, 32–96 KiB on WAN, one large video frame on short paths)
+//!    without inflating `bandwidth_estimate`, so
 //!    still screens never starve the first motion/keyframe burst while native
 //!    `ProbeRTT` can still drain `in_flight` to refresh `min_rtt`.
 
@@ -37,10 +38,18 @@ const MAX_FLOOR_CWND: u64 = 96 * 1024;
 const MIN_FLOOR_RTT: Duration = Duration::from_millis(40);
 const MAX_FLOOR_RTT: Duration = Duration::from_millis(200);
 
+/// Below 5 ms a 25 ms queue costs several high-refresh frames.
+pub const LOW_RTT: Duration = Duration::from_millis(5);
+const LOW_RTT_SLACK: Duration = Duration::from_millis(2);
+/// One 150 KiB frame plus shard headers. Native pacing still limits its send rate.
+const LOW_RTT_CWND: u64 = 160 * 1024;
+/// Give bursty video a full 60 Hz frame interval to drain naturally.
+const PROBE_GRACE: Duration = Duration::from_millis(20);
+
 /// Sliding min-RTT window: two 5 s buckets (5–10 s effective horizon).
 const MIN_RTT_BUCKET: Duration = Duration::from_secs(5);
 /// Minimum excess RTT above `min_rtt` required to call a path queueing/inflated.
-const MIN_INFLATE_SLACK: Duration = Duration::from_millis(25);
+pub const MIN_INFLATE_SLACK: Duration = Duration::from_millis(25);
 
 /// Rolling loss-rate window: two 500 ms buckets (0.5–1.0 s effective horizon).
 const LOSS_BUCKET: Duration = Duration::from_millis(500);
@@ -165,13 +174,13 @@ pub struct WirelessBbr3 {
     inner: Box<dyn Controller>,
     min_rtt: SlidingMinRtt,
     latest_rtt: Option<Duration>,
-    seen_ack_batch: bool,
     loss: SlidingLoss,
     persistent_congested: bool,
     ecn_marked_at: Option<Instant>,
     last_loss_forwarded: bool,
     prev_inner_cwnd: u64,
     probe_rtt_drain_until: Option<Instant>,
+    probe_wait_since: Option<Instant>,
     // Observe the actual ACK_FREQUENCY parameters supplied by noq on this path.
     #[cfg(test)]
     pub(crate) ack_frequency: Option<(u64, Duration)>,
@@ -183,13 +192,13 @@ impl Clone for WirelessBbr3 {
             inner: self.inner.clone_box(),
             min_rtt: self.min_rtt.clone(),
             latest_rtt: self.latest_rtt,
-            seen_ack_batch: self.seen_ack_batch,
             loss: self.loss.clone(),
             persistent_congested: self.persistent_congested,
             ecn_marked_at: self.ecn_marked_at,
             last_loss_forwarded: self.last_loss_forwarded,
             prev_inner_cwnd: self.prev_inner_cwnd,
             probe_rtt_drain_until: self.probe_rtt_drain_until,
+            probe_wait_since: self.probe_wait_since,
             #[cfg(test)]
             ack_frequency: self.ack_frequency,
         }
@@ -203,23 +212,27 @@ impl WirelessBbr3 {
             inner,
             min_rtt: SlidingMinRtt::new(now),
             latest_rtt: None,
-            seen_ack_batch: false,
             loss: SlidingLoss::new(now),
             persistent_congested: false,
             ecn_marked_at: None,
             last_loss_forwarded: false,
             prev_inner_cwnd,
             probe_rtt_drain_until: None,
+            probe_wait_since: None,
             #[cfg(test)]
             ack_frequency: None,
         }
+    }
+
+    fn low_rtt(&self) -> bool {
+        self.min_rtt.min().is_some_and(|min| min < LOW_RTT)
     }
 
     fn is_rtt_inflated(&self) -> bool {
         let (Some(latest), Some(min)) = (self.latest_rtt, self.min_rtt.min()) else {
             return false;
         };
-        let slack = (min / 4).max(MIN_INFLATE_SLACK);
+        let slack = if min < LOW_RTT { LOW_RTT_SLACK } else { (min / 4).max(MIN_INFLATE_SLACK) };
         latest > min.saturating_add(slack)
     }
 
@@ -242,6 +255,9 @@ impl WirelessBbr3 {
     }
 
     fn floor_cwnd(&self) -> u64 {
+        if self.low_rtt() {
+            return LOW_RTT_CWND;
+        }
         let rtt = self.clamped_floor_rtt();
         // 2 * BDP at 2 Mbps (matching BBR's default cwnd_gain = 2.0), clamped to [32 KB, 96 KB].
         let bdp2 = (FLOOR_BYTES_PER_SEC as u128 * rtt.as_millis() * 2 / 1000) as u64;
@@ -255,7 +271,20 @@ impl WirelessBbr3 {
         let cur = self.inner.window();
         let prev = self.prev_inner_cwnd;
         self.prev_inner_cwnd = cur;
-        if self.probe_rtt_drain_until.is_some() {
+        if self.low_rtt() && self.inner.probe_rtt_needs_drain() {
+            // Continuous traffic (e.g. a parallel file transfer) may never
+            // leave a gap. Yield until native BBR arms its probe timer, then
+            // restore the floor immediately, not after the 200 ms dwell.
+            let since = *self.probe_wait_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= PROBE_GRACE {
+                self.probe_rtt_drain_until = Some(now + LOW_RTT * 2);
+            }
+            return;
+        }
+        self.probe_wait_since = None;
+        if self.low_rtt() {
+            self.probe_rtt_drain_until = None;
+        } else if self.probe_rtt_drain_until.is_some() {
             if cur > prev {
                 self.probe_rtt_drain_until = None;
             }
@@ -298,17 +327,21 @@ impl Controller for WirelessBbr3 {
         if self.ecn_marked_at.is_some_and(|marked| sent > marked) {
             self.ecn_marked_at = None;
         }
-        // `noq-proto` updates `rtt` right after `on_end_acks`, so skip batch 0 to avoid
-        // recording `initial_rtt` before the first real `ack_delay`-adjusted sample exists.
-        if self.seen_ack_batch {
-            let srtt = rtt.get();
-            if !srtt.is_zero() {
-                self.min_rtt.record(now, srtt);
-                self.latest_rtt = Some(srtt);
-            }
-        }
         self.loss.record_ack(now, bytes);
         self.inner.on_ack(now, sent, bytes, pn, app_limited, rtt);
+    }
+
+    fn on_rtt_update(&mut self, now: Instant, sample: Duration, smoothed: Duration) {
+        if sample.is_zero() {
+            return;
+        }
+        // Use a short sample immediately, even if the handshake still dominates
+        // SRTT. Keep the wireless baseline and spike filtering on longer paths.
+        if sample < LOW_RTT && !self.low_rtt() {
+            self.probe_rtt_drain_until = None;
+        }
+        self.min_rtt.record(now, if sample < LOW_RTT { sample } else { smoothed });
+        self.latest_rtt = Some(if self.low_rtt() { sample } else { smoothed });
     }
 
     fn on_end_acks(
@@ -318,7 +351,6 @@ impl Controller for WirelessBbr3 {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
-        self.seen_ack_batch = true;
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
         self.update_probe_rtt_drain(now);
@@ -428,6 +460,7 @@ mod tests {
         lost_forwarded: u64,
         spurious_forwarded: u64,
         next_end_acks_cwnd: Option<u64>,
+        needs_drain: bool,
     }
 
     impl StubController {
@@ -439,11 +472,16 @@ mod tests {
                 lost_forwarded: 0,
                 spurious_forwarded: 0,
                 next_end_acks_cwnd: None,
+                needs_drain: false,
             }
         }
     }
 
     impl Controller for StubController {
+        fn probe_rtt_needs_drain(&self) -> bool {
+            self.needs_drain
+        }
+
         fn on_end_acks(
             &mut self,
             _now: Instant,
@@ -504,6 +542,71 @@ mod tests {
         fn into_any(self: Box<Self>) -> Box<dyn Any> {
             self
         }
+    }
+
+    #[test]
+    fn issue41_lan_probe_preserves_a_frame_but_a_short_queue_exposes_loss() {
+        let t = Instant::now();
+        let mut stub = StubController::new(200_000, 8_000_000, Some(60_000_000));
+        stub.next_end_acks_cwnd = Some(5520);
+        let mut cc = WirelessBbr3::new(Box::new(stub), t);
+        cc.on_rtt_update(t, Duration::from_millis(2), Duration::from_millis(2));
+        cc.on_end_acks(t, 0, false, Some(1));
+        assert!(cc.window() >= 150 * 1024, "ProbeRTT window = {}", cc.window());
+        assert_eq!(cc.metrics().congestion_window, cc.window());
+        assert_eq!(cc.metrics().bandwidth_estimate, Some(60_000_000));
+
+        cc.loss.record_ack(t, 100_000);
+        cc.on_rtt_update(t, Duration::from_millis(5), Duration::from_millis(2));
+        cc.on_packet_lost(1200, 2, t);
+        assert!(cc.last_loss_forwarded);
+        assert_eq!(cc.window(), 5520);
+    }
+
+    #[test]
+    fn issue41_busy_lan_drains_only_until_probe_timer_starts() {
+        let t = Instant::now();
+        let mut stub = StubController::new(5520, 8_000_000, None);
+        stub.needs_drain = true;
+        let mut cc = WirelessBbr3::new(Box::new(stub.clone()), t);
+        let rtt = Duration::from_millis(2);
+        cc.on_rtt_update(t, rtt, rtt);
+        cc.on_end_acks(t, 60_000, false, Some(1));
+        assert_eq!(cc.window(), LOW_RTT_CWND);
+        cc.on_end_acks(t + PROBE_GRACE, 60_000, false, Some(2));
+        cc.on_rtt_update(t + PROBE_GRACE, rtt, rtt);
+        assert_eq!(cc.window(), 5520);
+        stub.needs_drain = false;
+        cc.inner = Box::new(stub);
+        cc.on_end_acks(t + PROBE_GRACE + rtt, 1200, false, Some(3));
+        assert_eq!(cc.window(), LOW_RTT_CWND);
+    }
+
+    #[test]
+    fn issue41_lan_inflation_does_not_wait_for_25_ms() {
+        let t = Instant::now();
+        let mut cc = WirelessBbr3::new(Box::new(StubController::new(100_000, 500_000, None)), t);
+        let ms = Duration::from_millis;
+        cc.on_rtt_update(t, ms(1), ms(20));
+        cc.on_rtt_update(t, ms(4), ms(18));
+        assert!(cc.is_rtt_inflated());
+        cc.on_rtt_update(t, ms(2), ms(16));
+        assert!(!cc.is_rtt_inflated());
+
+        // After a path change the short baseline expires. A random loss
+        // coinciding with a single cellular RTT spike remains shielded.
+        let later = t + MIN_RTT_BUCKET * 2;
+        cc.on_rtt_update(later, ms(80), ms(80));
+        cc.on_rtt_update(later, ms(120), ms(85));
+        cc.loss.record_ack(later, 200_000);
+        for pn in 0..6 {
+            cc.on_packet_lost(1200, pn, later);
+            assert!(!cc.last_loss_forwarded);
+        }
+        assert_eq!(cc.window(), 100_000);
+        cc.on_rtt_update(later, ms(125), ms(110));
+        cc.on_packet_lost(1200, 7, later);
+        assert!(cc.last_loss_forwarded);
     }
 
     #[test]
