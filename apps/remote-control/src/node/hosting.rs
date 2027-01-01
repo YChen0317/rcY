@@ -1031,6 +1031,28 @@ pub(super) async fn open_pooled_term_stream(
     Ok((conn, send, recv))
 }
 
+/// Drain unread stdin before dropping the socket so Winsock does not reset a
+/// fast reply. EOF-delimited protocols (notably SSH) need our FIN first.
+async fn graceful_close_tcp(
+    mut tcp_r: tokio::net::tcp::OwnedReadHalf,
+    mut tcp_w: tokio::net::tcp::OwnedWriteHalf,
+    client_closes_first: bool,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !client_closes_first {
+        let _ = tcp_w.shutdown().await;
+    }
+    let wait = Duration::from_secs(if client_closes_first { 5 } else { 1 });
+    let _ = tokio::time::timeout(wait, async {
+        let mut sink = [0u8; 256];
+        while matches!(tcp_r.read(&mut sink).await, Ok(n) if n > 0) {}
+    })
+    .await;
+    if client_closes_first {
+        let _ = tcp_w.shutdown().await;
+    }
+}
+
 async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
     use tokio::io::AsyncReadExt;
     let _ = stream.set_nodelay(true);
@@ -1043,84 +1065,101 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     let mut id_bytes = [0u8; 32];
     tcp_r.read_exact(&mut id_bytes).await?;
     let target = EndpointId::from_bytes(&id_bytes)?;
-    let Some((term::OPEN, open_payload)) = term::read_frame_io(&mut tcp_r).await? else {
+    let Some((kind @ (term::OPEN | term::protocol::PROXY_EXEC), open_payload)) = term::read_frame_io(&mut tcp_r).await? else {
         return Ok(());
     };
-    let mut open = match term::Open::decode(&open_payload) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
-            return Ok(());
-        }
-    };
-    // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
-    open.proof.clear();
-
-    let lease = term_lease(&sh, target, &open)?;
-    let (mut conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
-        Ok(x) => x,
-        Err(e) => {
-            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
-            return Ok(());
-        }
-    };
-    if term::write_frame(&mut q_send, term::OPEN, &open.encode()).await.is_err() {
-        // Stale pooled connection: evict and retry once on a fresh connection.
-        evict_term(&lease, &conn).await;
-        match open_pooled_term_stream(&sh, target, &lease).await {
-            Ok((c2, mut s2, r2)) => {
-                if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
-                    evict_term(&lease, &c2).await;
-                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
-                    return Ok(());
+    let cancel_exec = kind == term::protocol::PROXY_EXEC;
+    let start = async {
+        let mut open = term::Open::decode(&open_payload)?;
+        anyhow::ensure!(!cancel_exec || open.what == term::What::Exec, "invalid proxy exec request");
+        // The local node authenticates as sh.me. Never forward a CLI-supplied proof.
+        open.proof.clear();
+        let lease = term_lease(&sh, target, &open)?;
+        let payload = open.encode();
+        let mut retried = false;
+        loop {
+            let (conn, mut send, recv) = open_pooled_term_stream(&sh, target, &lease).await?;
+            match term::write_frame(&mut send, term::OPEN, &payload).await {
+                Ok(()) => return anyhow::Ok((lease, conn, send, recv)),
+                Err(e) => {
+                    // Retry the initial OPEN once if the cached connection went stale.
+                    evict_term(&lease, &conn).await;
+                    if retried { return Err(e); }
+                    retried = true;
                 }
-                conn = c2;
-                q_send = s2;
-                q_recv = r2;
-            }
-            Err(e) => {
-                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
-                return Ok(());
             }
         }
-    }
+    };
+    let (_lease, conn, mut q_send, mut q_recv) = match start.await {
+        Ok(stream) => stream,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            graceful_close_tcp(tcp_r, tcp_w, true).await;
+            return Ok(());
+        }
+    };
 
     // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
-    let up = async move {
-        while let Ok(Some((k, p))) = term::read_frame_io(&mut tcp_r).await {
-            if term::write_frame(&mut q_send, k, &p).await.is_err() {
-                break;
+    let clean_remote_eof = {
+        let up = async {
+            loop {
+                match term::read_frame_io(&mut tcp_r).await {
+                    Ok(Some((k, p))) => {
+                        if term::write_frame(&mut q_send, k, &p).await.is_err() {
+                            break false; // The host may still have an error or EXIT to send.
+                        }
+                    }
+                    Ok(None) if !cancel_exec => {
+                        // Legacy exec and WSL SSH still expect output after a write FIN.
+                        let _ = q_send.finish();
+                        break false;
+                    }
+                    Ok(None) | Err(_) => break true,
+                }
             }
+        };
+        let down = async {
+            let mut admitting = true;
+            let mut saw_terminal = false;
+            loop {
+                match term::read_frame(&mut q_recv).await {
+                    Ok(Some((k, p))) => {
+                        admitting &= !matches!(k, term::protocol::READY | term::ERROR);
+                        if matches!(k, term::EXIT | term::DONE | term::END | term::ERROR) {
+                            saw_terminal = true;
+                        }
+                        if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
+                            break None;
+                        }
+                    }
+                    end => {
+                        // Keep rcY's exact admission failure (e.g. locked or revoked).
+                        if admitting
+                            && let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
+                            && let Ok(code) = u32::try_from(close.error_code.into_inner())
+                            && code != 0
+                        {
+                            term::write_frame_io(&mut tcp_w, term::protocol::PROXY_REJECTED, &code.to_be_bytes()).await.ok()?;
+                            break Some(true);
+                        }
+                        break end.ok().map(|_| saw_terminal);
+                    }
+                }
+            }
+        };
+        tokio::pin!(down);
+        tokio::select! {
+            client_closed = up => if client_closed { None } else { down.await },
+            clean = &mut down => clean,
         }
+    };
+    if let Some(saw_terminal) = clean_remote_eof {
         let _ = q_send.finish();
-    };
-    let down = async move {
-        let mut admitting = true;
-        while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
-            admitting &= !matches!(k, term::protocol::READY | term::ERROR);
-            if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
-                return;
-            }
-        }
-        if admitting
-            && let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
-            && let Ok(code) = u32::try_from(close.error_code.into_inner())
-            && code != 0
-        {
-            let _ = term::write_frame_io(&mut tcp_w, term::protocol::PROXY_REJECTED, &code.to_be_bytes()).await;
-        }
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tcp_w).await;
-    };
-    tokio::pin!(up, down);
-    tokio::select! {
-        () = &mut up => down.await,
-        () = &mut down => {
-            // On pooled SSH, let the client see FIN and acknowledge it before
-            // dropping its read half. Other terminal clients may keep stdin open.
-            if open.what == term::What::WslSsh {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), up).await;
-            }
-        }
+        graceful_close_tcp(tcp_r, tcp_w, saw_terminal).await;
+    } else {
+        // Only this stream belongs to the disconnected CLI, not the pooled connection.
+        let _ = q_send.reset(0u32.into());
+        let _ = q_recv.stop(0u32.into());
     }
     Ok(())
 }
@@ -1928,6 +1967,10 @@ async fn admit_inner(
                 Answer::Cancelled
             }
             _ = conn.closed() => {
+                asking.cancel();
+                Answer::Cancelled
+            }
+            _ = send.stopped() => {
                 asking.cancel();
                 Answer::Cancelled
             }

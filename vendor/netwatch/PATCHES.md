@@ -22,3 +22,9 @@ when the interface and prefix stay in place.
 On explicit rebind failure, publish the broken state and wake I/O for retry.
 Explicit close cancels retries; `UdpSocket::close_now` releases the preferred
 port from iroh's synchronous abort path without requiring a Tokio runtime.
+
+## Apple interface notifications
+
+Strip the trailing ASCII interface number before matching `awdl`, `llw` and
+`ipsec` on BSD targets. Changes to those interfaces should not restart
+discovery. Keep physical and tunnel interfaces such as `en0` and `utun0`.

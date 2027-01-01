@@ -718,18 +718,13 @@ struct Seen {
 impl Middlebox {
     /// Fronts the relay on 127.0.0.2.
     async fn new(relay: &RelayUrl) -> Middlebox {
-        Self::at(relay, std::net::IpAddr::from([127, 0, 0, 2]), "127.0.0.2").await
-    }
-
-    /// Fronts the relay on `front_ip`; [`Self::url`] names the relay by `host`.
-    async fn at(relay: &RelayUrl, front_ip: std::net::IpAddr, host: &str) -> Middlebox {
         use std::sync::{Arc, Mutex, atomic::AtomicBool};
         use tokio::net::UdpSocket;
 
         let port = relay.port().expect("relay URL has a port");
         let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let front = SocketAddr::new(front_ip, port);
-        let url: RelayUrl = relay.to_string().replace("127.0.0.1", host).parse().unwrap();
+        let front = SocketAddr::from(([127, 0, 0, 2], port));
+        let url: RelayUrl = relay.to_string().replace("127.0.0.1", "127.0.0.2").parse().unwrap();
         rc_relay::tls::learn(&url);
         let mb = Middlebox {
             url,
@@ -963,21 +958,23 @@ async fn udp_fast_path_fails_over_quickly_and_survives_tcp_resets() {
 /// UDP port on the family its TCP connection did not use, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_fast_path_probes_the_other_ip_family() {
+    use iroh_relay::{KeyCache, udp_relay::{ClientUdpMsg, decode_client_msg}};
+
     let s = Setup::new("udp-dual").await;
     let ka = key();
     s.claim(&ka).await;
-    // "localhost" resolves to 127.0.0.1 and ::1. The relay listens on 127.0.0.1 only; the
-    // middlebox fronts it on [::1], so whichever family TCP uses, the other one is the box.
-    let mb = Middlebox::at(&s.url, std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST), "localhost").await;
-    let a = s.endpoint_at(&mb.url, ka, None).await;
-    let start = std::time::Instant::now();
-    while mb.tokens() == 0 {
-        assert!(start.elapsed() < Duration::from_secs(10), "no UDP probe reached the [::1] side");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // Only IPv4 accepts TCP. If IPv6 could win the TCP race, the other
+    // family would be IPv4 and a probe to ::1 would prove nothing.
+    let probe = tokio::net::UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, s.url.port().unwrap())).await.unwrap();
+    let url: RelayUrl = s.url.to_string().replace("127.0.0.1", "localhost").parse().unwrap();
+    rc_relay::tls::learn(&url);
+    let a = s.endpoint_at(&url, ka, None).await;
+    let mut buf = [0; 2048];
+    let len = tokio::time::timeout(Duration::from_secs(10), probe.recv(&mut buf))
+        .await.expect("no UDP probe reached [::1]").unwrap();
+    assert!(matches!(decode_client_msg(&buf[..len], &KeyCache::new(16)), Some(ClientUdpMsg::Ping { .. })));
     assert_eq!(a.metrics().socket.send_relay_udp.get(), 0);
     assert_eq!(a.metrics().socket.recv_relay_udp.get(), 0);
-    eprintln!("[::1] UDP probe after {:?}", start.elapsed());
 }
 
 /// The server stops pushing a client's downlink over UDP 3 s after its last READY/SEND,
