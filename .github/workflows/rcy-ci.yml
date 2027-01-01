@@ -51,6 +51,11 @@ jobs:
           fi
           /usr/bin/python3 -I .github/scripts/test-release.py
       - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+      - name: Test local QUIC transport patches
+        run: |
+          cargo test --locked --manifest-path vendor/noq-proto/Cargo.toml --lib -- \
+            tests::multipath:: connection::pacing::tests:: \
+            first_app_limited_ack_replaces_startup_pacing_placeholder keepalives_preserve_bandwidth_on_resume
       - run: python3 tools/plugins.py check
       - run: cargo test --locked -p rcy-kvm-plugin -p rcy-ssh-plugin -p rcy-files-plugin
       - run: cargo test --locked -p rc-proto --test crate_dag
@@ -75,6 +80,7 @@ jobs:
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update:: lobby::ui::software_update:: rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            lobby::lobby_log_preserves term::host::stopped_output node::handoff_tests::term_proxy_preserves \
             files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::host::tests lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::wallpaper lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \
@@ -126,6 +132,7 @@ jobs:
           test "$(uname -m)" = arm64
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update:: lobby::ui::software_update:: rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            term::host::stopped_output node::handoff_tests::term_proxy_preserves \
             files::api:: files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::wallpaper lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \

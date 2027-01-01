@@ -3,7 +3,7 @@
 这里是 crates.io 上 iroh-relay 1.4.1 的原样拷贝（去掉了 `.cargo-ok` 和 `Cargo.lock`），
 工作区根 `Cargo.toml` 用 `[patch.crates-io]` 让所有人（包括 iroh 客户端那一侧）都编译这一份。
 服务端只加了 rc-relay 需要的钩子，不改原有行为：不用这些钩子时，和原版完全一样。
-客户端只改了拨号时 IPv4/IPv6 的先后（见表最后一行）。
+客户端的双栈拨号、TLS 和 UDP 改动见下表。
 
 升级 iroh 时：拿新版本重新拷一份，按下表把改动补回去，再跑 `cargo test -p rc-relay`。
 
@@ -30,3 +30,4 @@
 | `Cargo.toml` | `[lib]` 的 `crate-type` 由 `["lib", "cdylib"]` 改为 `["lib"]`（2026-12-02） | `rc-android` 已将 `iroh-relay` 静态链接进 `librc_android.so`；保留 `cdylib` 会让 `cargo ndk` 多编译并拷贝一份无人加载的 `libiroh_relay.so`（约 1.04 MB）进 APK |
 | `src/server/client.rs` | 被同 `EndpointId` 新连接顶替进入 `inactive` 状态（发出 `Status::SameEndpointIdConnected`）的旧连接在 2 秒后发出首轮保活 PING，并用 `new_ping_with_timeout(3s)` 配合 5 秒重复间隔探测（间隔严格大于超时，避免覆写超时计时器），重新恢复 `Status::Healthy` 时恢复默认间隔（2026-12-08） | 客户端切网重连后旧半开 TCP 留在 `inactive`，默认 25～30 秒才发 PING 判死；期间若新连接抖动断开，服务端会把死连接重新扶正为 `active` 吞掉包二十多秒。缩短非活跃探测周期既保留存活连接正常回退（不破坏上游 `test_clients_same_endpoint_id`），又可在约 5 秒内可靠清理半开死连接 |
 | `src/server/clients.rs`、`src/server/client.rs`、`src/udp_relay.rs` | 登记时先锁定端点再启动 I/O；同一把锁下校验 active 并写入 UDP 路由，替换和注销串行清理；原连接仅在短探测 PONG 匹配且没有新 active 时恢复转发 | 防止先退出后入表、旧 READY 在清理后回写，以及新连接早退时将半开的旧连接提前扶正 |
+| `src/client/tls.rs`、`Cargo.toml`、`tests/relay_hyper.rs` | 按 URL 中的域名或 IP 校验证书，直连和 HTTPS 代理都支持 IPv6 字面量。Unix 由系统提供 IPv4 字面量的 NAT64 候选地址 | IPv6 地址的方括号只用于 URL 和 CONNECT。拨号使用合成地址时，仍按原始 IP 验证身份。回归测试覆盖证书匹配与不匹配、原始端口和系统提供的 IPv6 前缀 |

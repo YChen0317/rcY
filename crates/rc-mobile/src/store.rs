@@ -151,13 +151,22 @@ struct StoreDisk {
     writing: Mutex<()>,
 }
 
+const DEVICE_KEY: &str = "device.key";
+
 // Callers serialize writes to a given name, including recovery of a stale temporary file.
 fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
-    let mut file = match File::create_new(&tmp) {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if name == DEVICE_KEY {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&tmp) {
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             fs::remove_file(&tmp)?;
-            File::create_new(&tmp)?
+            options.open(&tmp)?
         }
         result => result?,
     };
@@ -185,18 +194,38 @@ impl Store {
         // Engine startup runs before the store mutex exists.
         static KEY_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = KEY_INIT.lock().unwrap();
-        let key_path = dir.join("device.key");
-        let key = match std::fs::read(&key_path) {
-            Ok(bytes) => {
-                let arr: [u8; 32] = bytes
-                    .as_slice()
-                    .try_into()
-                    .context("device.key must be 32 bytes")?;
+        let key_path = dir.join(DEVICE_KEY);
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Loading can now chmod the file. Never follow a link or block on a FIFO.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let key = match options.open(&key_path) {
+            Ok(mut file) => {
+                use std::io::Read;
+                let meta = file.metadata().with_context(|| format!("stat {}", key_path.display()))?;
+                anyhow::ensure!(meta.is_file(), "device.key must be a regular file");
+                anyhow::ensure!(meta.len() == 32, "device.key must be 32 bytes");
+                let mut arr = [0; 32];
+                file.read_exact(&mut arr).with_context(|| format!("read {}", key_path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    anyhow::ensure!(meta.nlink() == 1, "device.key has multiple links");
+                    if meta.permissions().mode() & 0o777 != 0o600
+                        && let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600))
+                    {
+                        tracing::warn!("Could not restrict {}: {err}", key_path.display());
+                    }
+                }
                 SecretKey::from_bytes(&arr)
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let k = SecretKey::generate();
-                write_file_atomic(dir, "device.key", &k.to_bytes())
+                write_file_atomic(dir, DEVICE_KEY, &k.to_bytes())
                     .with_context(|| format!("write {}", key_path.display()))?;
                 k
             }
@@ -798,6 +827,11 @@ mod tests {
         let (key, _) = Store::load(&dir).unwrap();
         assert!(!tmp.exists());
         assert_eq!(fs::read(&key_path).unwrap(), key.to_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(Store::load(&dir).unwrap().0.public(), key.public());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -806,10 +840,47 @@ mod tests {
     fn failed_device_key_rename_cleans_up_tmp() {
         let dir = std::env::temp_dir().join(format!("rc-key-{}", SecretKey::generate().public()));
         fs::create_dir_all(dir.join("device.key")).unwrap();
-        assert!(write_file_atomic(&dir, "device.key", &[0; 32]).is_err());
+        assert!(write_file_atomic(&dir, DEVICE_KEY, &[0; 32]).is_err());
         assert!(!dir.join("device.key.tmp").exists());
         assert!(dir.join("device.key").is_dir());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_device_key_permissions_are_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rc-key-perm-{}", SecretKey::generate().public()));
+        fs::create_dir_all(&dir).unwrap();
+        let original = SecretKey::generate();
+        let key_path = dir.join("device.key");
+        fs::write(&key_path, original.to_bytes()).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o644);
+
+        let (loaded, _) = Store::load(&dir).unwrap();
+        assert_eq!(loaded.public(), original.public());
+        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn loading_device_key_does_not_chmod_a_link_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("rc-key-link-{}", SecretKey::generate().public()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other");
+        let key_path = dir.join(DEVICE_KEY);
+        fs::write(&other, [42; 32]).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&other, &key_path).unwrap();
+        assert!(Store::load(&dir).is_err());
+        fs::remove_file(&key_path).unwrap();
+        fs::hard_link(&other, &key_path).unwrap();
+        assert!(Store::load(&dir).is_err());
+        assert_eq!(fs::metadata(&other).unwrap().permissions().mode() & 0o777, 0o644);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

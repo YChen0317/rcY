@@ -192,7 +192,45 @@ async fn builder(
 
 /// The relay this endpoint is reachable through now, if any.
 pub fn home_relay(ep: &Endpoint) -> Option<RelayUrl> {
-    ep.addr().relay_urls().next().cloned()
+    use iroh::Watcher;
+    ep.home_relay_status().get().into_iter().find(|s| s.is_connected()).map(|s| s.url().clone())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn selected_but_disconnected_relay_is_not_a_live_home() {
+    use iroh::Watcher;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url: RelayUrl = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut io = BufReader::new(socket);
+                let mut line = String::new();
+                if io.read_line(&mut line).await.unwrap_or(0) != 0 {
+                    // The latency probe succeeds, but a 200 is not a relay upgrade.
+                    let _ = io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                }
+            });
+        }
+    });
+    let ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([url.clone()])))
+        .bind().await.unwrap();
+    let mut status = ep.home_relay_status();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !status.get().iter().any(|s| s.url() == &url && s.last_error().is_some()) {
+            status.updated().await.unwrap();
+        }
+    }).await.expect("selected relay should report a failed connection");
+    assert!(ep.addr().relay_urls().any(|u| u == &url));
+    assert_eq!(home_relay(&ep), None);
+    assert!(ep.connected_relays().is_empty());
+    ep.close().await;
+    server.abort();
 }
 
 /// `%APPDATA%\remote-control\device.key` unless overridden.
