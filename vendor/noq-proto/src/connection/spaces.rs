@@ -1166,8 +1166,19 @@ impl PendingAcks {
     }
 
     pub(super) fn set_ack_frequency_params(&mut self, frame: &frame::AckFrequency) {
-        self.ack_eliciting_threshold = frame.ack_eliciting_threshold.into_inner();
-        self.reordering_threshold = frame.reordering_threshold.into_inner();
+        self.set_ack_frequency_thresholds(
+            frame.ack_eliciting_threshold.into_inner(),
+            frame.reordering_threshold.into_inner(),
+        );
+    }
+
+    pub(super) fn set_ack_frequency_thresholds(
+        &mut self,
+        ack_eliciting_threshold: u64,
+        reordering_threshold: u64,
+    ) {
+        self.ack_eliciting_threshold = ack_eliciting_threshold;
+        self.reordering_threshold = reordering_threshold;
     }
 
     pub(super) fn set_immediate_ack_required(&mut self) {

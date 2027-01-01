@@ -989,6 +989,10 @@ impl Connection {
             now,
             &self.config,
         );
+        if let Some((threshold, max_ack_delay)) = self.ack_frequency.sent_params() {
+            data.congestion
+                .on_ack_frequency_update(threshold, max_ack_delay);
+        }
 
         data.validated = validated;
         if let Some(initial_rtt) = initial_rtt {
@@ -1006,6 +1010,11 @@ impl Connection {
         let path = vacant_entry.insert(PathState { data, prev: None });
 
         let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
+        if let Some((threshold, reordering)) = self.ack_frequency.received_params() {
+            pn_space
+                .pending_acks
+                .set_ack_frequency_thresholds(threshold, reordering);
+        }
         if let Some(pn) = pn {
             pn_space.dedup.insert(pn);
         }
@@ -1085,7 +1094,7 @@ impl Connection {
                 .map(|p| p.data.rtt.get())
                 .min()
                 .expect("one path exists");
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
+            self.spaces[SpaceId::Data].pending.ack_frequency |= self
                 .ack_frequency
                 .should_send_ack_frequency(rtt, config, &self.peer_params)
                 && self.highest_space == SpaceKind::Data
@@ -6170,7 +6179,6 @@ impl Connection {
             .collect();
         let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
         let space = &mut self.spaces[space_id];
-        let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
 
         // HANDSHAKE_DONE
         if !is_0rtt
@@ -6224,14 +6232,16 @@ impl Connection {
 
             // Safe to unwrap because this is always provided when ACK frequency is enabled
             let config = self.config.ack_frequency_config.as_ref().unwrap();
+            let path_rtt = self.paths.get(&path_id).expect("known path").data.rtt.get();
 
             // Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
             let max_ack_delay = self.ack_frequency.candidate_max_ack_delay(
-                path.rtt.get(),
+                path_rtt,
                 config,
                 &self.peer_params,
             );
 
+            let ack_eliciting_threshold = config.ack_eliciting_threshold.into_inner();
             let frame = frame::AckFrequency {
                 sequence: sequence_number,
                 ack_eliciting_threshold: config.ack_eliciting_threshold,
@@ -6240,13 +6250,20 @@ impl Connection {
             };
             builder.write_frame(frame, stats);
 
-            self.ack_frequency
-                .ack_frequency_sent(path_id, builder.packet_number, max_ack_delay);
-            path.congestion.on_ack_frequency_update(
-                config.ack_eliciting_threshold.into_inner(),
+            self.ack_frequency.ack_frequency_sent(
+                path_id,
+                builder.packet_number,
+                ack_eliciting_threshold,
                 max_ack_delay,
             );
+            for path_state in self.paths.values_mut() {
+                path_state
+                    .data
+                    .congestion
+                    .on_ack_frequency_update(ack_eliciting_threshold, max_ack_delay);
+            }
         }
+        let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
 
         // PATH_CHALLENGE (on-path)
         if !scheduling_info.is_abandoned

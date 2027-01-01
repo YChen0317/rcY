@@ -243,9 +243,9 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 
 fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
-    // noq only requests this from peers advertising min_ack_delay. Threshold
-    // zero asks for an immediate ACK on existing paths. Paths opened later
-    // start with the default threshold but share the connection's delay cap.
+    // noq only requests this from peers advertising min_ack_delay. With the
+    // local noq-proto patch, threshold zero and the 2 ms delay cap also carry
+    // over to paths opened later and lost ACK_FREQUENCY frames are retransmitted.
     let mut ack = AckFrequencyConfig::default();
     ack.ack_eliciting_threshold(0u32.into())
         .max_ack_delay(Some(Duration::from_millis(2)));

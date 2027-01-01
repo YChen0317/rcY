@@ -13,12 +13,16 @@ pub(super) struct AckFrequencyState {
     in_flight_ack_frequency_frame: Option<(PathId, u64, Duration)>,
     next_outgoing_sequence_number: VarInt,
     pub(super) peer_max_ack_delay: Duration,
+    /// Most recently sent `(ack_eliciting_threshold, max_ack_delay)` for newly opened paths.
+    sent_params: Option<(u64, Duration)>,
 
     //
     // Receiving ACK_FREQUENCY frames
     /// The sequence number of the most recently received ACK_FREQUENCY frame
     last_ack_frequency_frame: Option<u64>,
     pub(super) max_ack_delay: Duration,
+    /// Most recently accepted `(ack_eliciting_threshold, reordering_threshold)` for newly opened paths.
+    received_params: Option<(u64, u64)>,
 }
 
 impl AckFrequencyState {
@@ -27,10 +31,20 @@ impl AckFrequencyState {
             in_flight_ack_frequency_frame: None,
             next_outgoing_sequence_number: VarInt(0),
             peer_max_ack_delay: default_max_ack_delay,
+            sent_params: None,
 
             last_ack_frequency_frame: None,
             max_ack_delay: default_max_ack_delay,
+            received_params: None,
         }
+    }
+
+    pub(super) fn sent_params(&self) -> Option<(u64, Duration)> {
+        self.sent_params
+    }
+
+    pub(super) fn received_params(&self) -> Option<(u64, u64)> {
+        self.received_params
     }
 
     /// Returns the `max_ack_delay` that should be requested of the peer when sending an
@@ -97,9 +111,11 @@ impl AckFrequencyState {
         &mut self,
         path_id: PathId,
         pn: u64,
+        ack_eliciting_threshold: u64,
         requested_max_ack_delay: Duration,
     ) {
         self.in_flight_ack_frequency_frame = Some((path_id, pn, requested_max_ack_delay));
+        self.sent_params = Some((ack_eliciting_threshold, requested_max_ack_delay));
     }
 
     /// Notifies the [`AckFrequencyState`] that a packet has been ACKed
@@ -141,6 +157,10 @@ impl AckFrequencyState {
             ));
         }
         self.max_ack_delay = max_ack_delay;
+        self.received_params = Some((
+            frame.ack_eliciting_threshold.into_inner(),
+            frame.reordering_threshold.into_inner(),
+        ));
 
         Ok(true)
     }

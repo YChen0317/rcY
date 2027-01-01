@@ -462,7 +462,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     #[cfg(windows)]
     let rt: &tokio::runtime::Runtime = rt_source.as_ref().map_or_else(|| owned_rt.as_ref().unwrap(), |s| s.runtime());
     #[cfg(not(windows))]
-    let owned_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let owned_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     #[cfg(not(windows))]
     let rt: &tokio::runtime::Runtime = &owned_rt;
     #[cfg(not(windows))]
