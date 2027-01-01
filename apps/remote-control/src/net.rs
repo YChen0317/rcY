@@ -417,14 +417,25 @@ fn select_path_congestion(paths: impl IntoIterator<Item = (bool, PathStats)>) ->
     Some((s.cwnd, s.bandwidth_estimate, s.lost_packets, s.congestion_events))
 }
 
+#[cfg(any(test, feature = "desktop"))]
+pub struct PacingPath {
+    pub bw: Option<u64>,
+    pub rtt_ms: f64,
+    kind: PathKind,
+    low_rtt: bool,
+}
+
+#[cfg(any(test, feature = "desktop"))]
+impl PacingPath {
+    pub fn low_rtt_direct(&self) -> bool {
+        self.kind == PathKind::Direct && self.low_rtt
+    }
+}
+
 #[cfg(feature = "desktop")]
-/// Single-snapshot path stats for video pacing: `(bandwidth_estimate_bps, selected_kind, selected_rtt_ms)`.
-///
-/// Reads `conn.paths()` once and `p.stats()` at most once per path, returning
-/// immediately when the selected path is live (`cwnd > 0`). Otherwise preserves
-/// the fallback bandwidth from the live path with the most sent bytes alongside
-/// the selected path's kind and RTT (or `(PathKind::None, 0.0)` if none is selected).
-pub fn pacing_path(conn: &Connection) -> (Option<u64>, PathKind, f64) {
+/// Read each path at most once. A fallback bandwidth estimate must never
+/// inherit the low-latency policy of a selected path that has disappeared.
+pub fn pacing_path(conn: &Connection) -> PacingPath {
     let paths = conn.paths();
     select_pacing_path(paths.iter(), |p| p.is_selected(), |p| path_kind(p.remote_addr()), |p| p.stats())
 }
@@ -435,15 +446,20 @@ fn select_pacing_path<P>(
     mut is_selected: impl FnMut(&P) -> bool,
     mut kind_of: impl FnMut(&P) -> PathKind,
     mut stats_of: impl FnMut(&P) -> PathStats,
-) -> (Option<u64>, PathKind, f64) {
+) -> PacingPath {
     let mut selected: Option<(PathKind, f64)> = None;
     let mut fallback: Option<(u64, Option<u64>)> = None;
     for p in paths {
         let s = stats_of(&p);
         if is_selected(&p) {
             if s.cwnd > 0 {
-                let (kind, rtt) = selected.unwrap_or_else(|| (kind_of(&p), s.rtt.as_secs_f64() * 1000.0));
-                return (s.bandwidth_estimate, kind, rtt);
+                return PacingPath {
+                    bw: s.bandwidth_estimate, kind: kind_of(&p), rtt_ms: s.rtt.as_secs_f64() * 1000.0,
+                    // A burst can push SRTT above 5 ms for a tick. Discard an
+                    // old minimum once even SRTT reaches the WAN jitter margin.
+                    low_rtt: s.min_rtt.is_some_and(|min| !min.is_zero() && min < rc_net::cc::LOW_RTT)
+                        && s.rtt < rc_net::cc::MIN_INFLATE_SLACK,
+                };
             }
             if selected.is_none() {
                 selected = Some((kind_of(&p), s.rtt.as_secs_f64() * 1000.0));
@@ -455,7 +471,7 @@ fn select_pacing_path<P>(
         }
     }
     let (kind, rtt) = selected.unwrap_or((PathKind::None, 0.0));
-    (fallback.and_then(|(_, bw)| bw), kind, rtt)
+    PacingPath { bw: fallback.and_then(|(_, bw)| bw), kind, rtt_ms: rtt, low_rtt: false }
 }
 
 /// Whether a global IPv6 address is on one of this computer's own on-link
@@ -1049,13 +1065,33 @@ mod tests {
     }
 
     #[test]
+    fn low_rtt_policy_requires_a_live_measured_direct_path() {
+        for (kind, cwnd, ms, min, low) in [
+            (PathKind::Direct, 32_000, 2, Some(2), true),
+            (PathKind::Direct, 32_000, 6, Some(2), true),
+            (PathKind::Direct, 32_000, 80, Some(2), false),
+            (PathKind::Direct, 32_000, 2, None, false),
+            (PathKind::Direct, 32_000, 5, Some(5), false),
+            (PathKind::Relay, 32_000, 2, Some(2), false),
+            (PathKind::Direct, 0, 2, Some(2), false),
+        ] {
+            let sample = select_pacing_path([true, false], |p| *p, |_| kind, |selected| {
+                if !selected { return make_stats(32_000, Some(5_000_000), 0, 0, 5000, 80); }
+                let mut s = make_stats(cwnd, Some(20_000_000), 0, 0, 1000, ms);
+                s.min_rtt = min.map(Duration::from_millis);
+                s
+            });
+            assert_eq!(sample.low_rtt_direct(), low);
+        }
+    }
+
+    #[test]
     fn select_pacing_path_early_returns_and_preserves_fallback_semantics() {
         // Empty path list.
         let empty: [(bool, PathKind, u64); 0] = [];
-        assert_eq!(
-            select_pacing_path(empty, |p| p.0, |p| p.1, |_| PathStats::default()),
-            (None, PathKind::None, 0.0)
-        );
+        let path = select_pacing_path(empty, |p| p.0, |p| p.1, |_| PathStats::default());
+        assert_eq!((path.bw, path.kind, path.rtt_ms), (None, PathKind::None, 0.0));
+        assert!(!path.low_rtt_direct());
 
         // Live selected path: short-circuits before trailing paths, and never queries kind on non-selected paths.
         let stats_calls = std::cell::Cell::new(0usize);
@@ -1065,7 +1101,7 @@ mod tests {
             (true, PathKind::Direct, make_stats(40_000, Some(80_000_000), 0, 0, 1_000, 4)),
             (false, PathKind::Public, make_stats(60_000, Some(90_000_000), 0, 0, 90_000, 100)),
         ];
-        let (bw, kind, rtt) = select_pacing_path(
+        let PacingPath { bw, kind, rtt_ms: rtt, .. } = select_pacing_path(
             live_sel,
             |p| p.0,
             |p| {
@@ -1088,7 +1124,7 @@ mod tests {
             (false, PathKind::Relay, make_stats(10_000, Some(12_000_000), 0, 0, 4_000, 35)),
             (false, PathKind::Relay, make_stats(12_000, Some(18_000_000), 0, 0, 4_000, 45)),
         ];
-        let (bw, kind, rtt) = select_pacing_path(
+        let PacingPath { bw, kind, rtt_ms: rtt, .. } = select_pacing_path(
             dead_sel,
             |p| p.0,
             |p| p.1,
@@ -1102,7 +1138,7 @@ mod tests {
             (false, PathKind::Relay, make_stats(10_000, Some(9_000_000), 0, 0, 1_000, 50)),
             (false, PathKind::Direct, make_stats(10_000, None, 0, 0, 2_000, 10)),
         ];
-        let (bw, kind, rtt) = select_pacing_path(
+        let PacingPath { bw, kind, rtt_ms: rtt, .. } = select_pacing_path(
             no_sel,
             |p| p.0,
             |p| p.1,
