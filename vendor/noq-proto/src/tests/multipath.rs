@@ -2358,3 +2358,61 @@ fn path_acks_follow_the_probed_path() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn ack_frequency_applies_to_paths_opened_later() -> TestResult {
+    let client = ["[::1:1]:1".parse()?, "[::1:2]:1".parse()?];
+    let server = ["[::2:1]:1".parse()?, "[::2:2]:1".parse()?];
+    let routes = ManyToManyRouting::simple_symmetric(client, server);
+    let mut ack = crate::AckFrequencyConfig::default();
+    ack.ack_eliciting_threshold(0u32.into())
+        .max_ack_delay(Some(Duration::from_millis(20)));
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_rtt(Duration::from_millis(10))
+        .ack_frequency_config(Some(ack));
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(transport)
+        .enable_multipath()
+        .disable_mtud_discovery()
+        .with_routes(routes)
+        .connect();
+    pair.drive();
+    assert!(pair.conn_mut(Client).stats().frame_rx.ack_frequency >= 1);
+    assert!(pair.conn_mut(Server).stats().frame_rx.ack_frequency >= 1);
+
+    let path = pair.open_path(
+        Client,
+        FourTuple::from_remote(server[1]),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+
+    // Wait only the 1 ms one-way latency (far below the 20 ms max_ack_delay).
+    // With threshold=0 inherited on the new path, a single ping must elicit an immediate PATH_ACK.
+    for (sender, receiver) in [(Client, Server), (Server, Client)] {
+        let acks_before = pair.path_stats(receiver, path).unwrap().frame_tx.path_acks;
+        let rx_af_before = pair.conn_mut(receiver).stats().frame_rx.ack_frequency;
+        let sent_at = pair.time;
+        pair.ping_path(sender, path)?;
+        match sender {
+            Client => pair.drive_client(),
+            Server => pair.drive_server(),
+        }
+        pair.time = sent_at + Duration::from_millis(1);
+        match receiver {
+            Client => pair.drive_client(),
+            Server => pair.drive_server(),
+        }
+        assert_eq!(
+            pair.conn_mut(receiver).stats().frame_rx.ack_frequency,
+            rx_af_before
+        );
+        assert!(
+            pair.path_stats(receiver, path).unwrap().frame_tx.path_acks > acks_before,
+            "{receiver:?} delayed PATH_ACK on newly opened path {path:?}"
+        );
+        pair.drive();
+    }
+    Ok(())
+}

@@ -371,6 +371,8 @@ impl Drop for EarlyDial {
 
 #[cfg(windows)]
 pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<()> {
+    // Cover the lobby's early dial as well as standalone sessions and reconnects.
+    let _boost = crate::streaming_boost::StreamingBoost::viewer();
     let Some(launch) = launch else { return run_core(a, None); };
     let LobbyLaunch { source, plan, click_at, report, register, gpu_cache } = launch;
     let id = a.id.to_string();
@@ -450,7 +452,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         Some((source, click, early, dial)) => (Some(source.clone()), None, Some(source), click, Some(early), Some(dial)),
         None => (
             None,
-            Some(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?),
+            Some(tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?),
             None,
             Instant::now(),
             None,
@@ -460,7 +462,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     #[cfg(windows)]
     let rt: &tokio::runtime::Runtime = rt_source.as_ref().map_or_else(|| owned_rt.as_ref().unwrap(), |s| s.runtime());
     #[cfg(not(windows))]
-    let owned_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let owned_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     #[cfg(not(windows))]
     let rt: &tokio::runtime::Runtime = &owned_rt;
     #[cfg(not(windows))]

@@ -3876,6 +3876,74 @@ fn ack_frequency_update_max_delay() {
     );
 }
 
+#[test]
+fn lost_ack_frequency_is_retransmitted() {
+    let _guard = subscribe();
+    let mut client_config = client_config_with_deterministic_pns();
+    let mut ack_freq_config = AckFrequencyConfig::default();
+    ack_freq_config
+        .ack_eliciting_threshold(0u32.into())
+        .max_ack_delay(Some(Duration::from_millis(2)));
+    Arc::get_mut(&mut client_config.transport)
+        .unwrap()
+        .ack_frequency_config(Some(ack_freq_config))
+        .mtu_discovery_config(None)
+        .initial_rtt(Duration::from_millis(10));
+
+    let mut pair = Pair::default_with_deterministic_pns();
+    pair.routes.set_latency(Duration::from_millis(10));
+    let client_ch = pair.begin_connect(client_config);
+    let mut server_ch = None;
+    let mut dropped = false;
+    for _ in 0..64 {
+        pair.drive_client();
+        if let Some(ch) = server_ch {
+            let tx = pair.client_conn_mut(client_ch).stats().frame_tx.ack_frequency;
+            let rx = pair.server_conn_mut(ch).stats().frame_rx.ack_frequency;
+            if tx == 1 && !dropped {
+                assert_eq!(rx, 0);
+                pair.server.inbound.clear();
+                dropped = true;
+                break;
+            }
+        }
+        pair.drive_server();
+        if server_ch.is_none()
+            && let Some(Ok(ch)) = pair.server.accepted.take()
+        {
+            server_ch = Some(ch);
+        }
+        if !pair.advance_time() {
+            break;
+        }
+    }
+    let server_ch = server_ch.expect("server accepted connection");
+    assert!(dropped, "client never emitted initial ACK_FREQUENCY");
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_rx
+            .ack_frequency,
+        0
+    );
+
+    pair.drive();
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .stats()
+            .frame_tx
+            .ack_frequency
+            >= 2
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_rx
+            .ack_frequency,
+        1
+    );
+}
+
 fn stream_chunks(mut recv: RecvStream<'_>) -> Vec<u8> {
     let mut buf = Vec::new();
 

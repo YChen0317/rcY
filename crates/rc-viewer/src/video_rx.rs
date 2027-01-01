@@ -66,6 +66,7 @@ pub enum RxEvent {
 pub enum Sample {
     Shard(ShardHeader, usize),
     Complete(u32),
+    Resend(u32),
     Picture { frame: u32, host_us: u32, bytes: usize, recovered: bool },
     Recovered(Duration, Option<Duration>),
     Loss { missing: Option<u32>, asked: bool },
@@ -402,8 +403,10 @@ fn run_deadline(
     sample: &mut impl FnMut(Sample),
 ) {
     for f in rx.ro.resends(now) {
-        if let Some(shards) = rx.asm.wanted(f) {
-            let _ = conn.send_datagram(Resend { frame: f, shards }.encode().into());
+        if let Some(shards) = rx.asm.wanted(f)
+            && conn.send_datagram(Resend { frame: f, shards }.encode().into()).is_ok()
+        {
+            sample(Sample::Resend(f));
         }
     }
     let lost = rx.ro.lost;

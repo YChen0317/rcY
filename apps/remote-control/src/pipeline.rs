@@ -153,69 +153,6 @@ unsafe fn copy_nv12_planes(
     }
 }
 
-/// Raises process priority, disables Windows 11 EcoQoS power throttling, and
-/// opts out of Windows 11 background timer-resolution ignoring while a
-/// streaming session is active, restoring defaults on drop.
-/// Background/service processes on hybrid CPUs (e.g. Intel Core Ultra) are
-/// otherwise scheduled on LP-E cores with half-clock VDBOX (~2x slower encode).
-pub(crate) struct StreamingBoost {
-    _timer: crate::audio::TimerPeriodGuard,
-}
-
-impl StreamingBoost {
-    pub(crate) fn enter() -> Self {
-        use windows::Win32::System::Threading::{
-            GetCurrentProcess, HIGH_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
-            SetPriorityClass, SetProcessInformation,
-        };
-        // Win11 22H2+ (processthreadsapi.h): keep timeBeginPeriod(1) effective
-        // even when this process has no foreground window.
-        const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
-        let _timer = crate::audio::TimerPeriodGuard::enter(1);
-        unsafe {
-            let p = GetCurrentProcess();
-            let _ = SetPriorityClass(p, HIGH_PRIORITY_CLASS);
-            let state = PROCESS_POWER_THROTTLING_STATE {
-                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
-                StateMask: 0,
-            };
-            let _ = SetProcessInformation(
-                p,
-                ProcessPowerThrottling,
-                &state as *const _ as *const _,
-                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
-        StreamingBoost { _timer }
-    }
-}
-
-impl Drop for StreamingBoost {
-    fn drop(&mut self) {
-        use windows::Win32::System::Threading::{
-            GetCurrentProcess, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
-        };
-        unsafe {
-            let p = GetCurrentProcess();
-            let _ = SetPriorityClass(p, NORMAL_PRIORITY_CLASS);
-            let state = PROCESS_POWER_THROTTLING_STATE {
-                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: 0,
-                StateMask: 0,
-            };
-            let _ = SetProcessInformation(
-                p,
-                ProcessPowerThrottling,
-                &state as *const _ as *const _,
-                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
-    }
-}
-
 fn first_frame_nudge_allowed(backend: Backend, read_only: bool) -> bool {
     backend == Backend::Dxgi && !read_only
 }
@@ -683,7 +620,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     -> Result<()>
 {
     mf::init_thread().map_err(|e| anyhow::Error::new(e).context(CaptureFailed(e.host_reason())))?;
-    let _boost = StreamingBoost::enter();
+    let _boost = crate::streaming_boost::StreamingBoost::host();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
     // Keep the machine and its screen awake while someone is connected.
     unsafe {

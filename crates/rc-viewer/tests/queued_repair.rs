@@ -38,11 +38,13 @@ async fn exercise(ahead: u32) {
     let (events, rx) = mpsc::unbounded_channel();
     let (frames, mut shown) = mpsc::unbounded_channel();
     let (complete, order) = std::sync::mpsc::channel();
+    let (resends, requests) = std::sync::mpsc::channel();
     let reader = video_rx::run(viewer.clone(), ctrl, Some(rx), |d| {
         frames.send(d.frame).unwrap();
         FramePush::Queued
     }, |_| {}, || false, |s| {
         if let Sample::Complete(id) = s { complete.send(id).unwrap(); }
+        if let Sample::Resend(id) = s { resends.send(id).unwrap(); }
     });
     tokio::pin!(reader);
     let mut acks = std::collections::BTreeMap::new();
@@ -71,6 +73,7 @@ async fn exercise(ahead: u32) {
             }
             if let Some(resend) = Resend::parse(&d) {
                 assert_eq!(resend.frame, 11);
+                assert_eq!(requests.try_recv().unwrap(), resend.frame);
                 break;
             }
         }

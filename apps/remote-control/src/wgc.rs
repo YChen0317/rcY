@@ -496,7 +496,7 @@ fn drain_agent_cmds(cmds: impl IntoIterator<Item = AgentCmd>) -> (Option<String>
 pub fn serve(first: &str) -> Result<()> {
     // stdout carries the frames.
     crate::stats::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _boost = crate::pipeline::StreamingBoost::enter();
+    let _boost = crate::streaming_boost::StreamingBoost::host();
     let start = Instant::now();
     if let Err(e) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
         let e = anyhow::Error::new(e).context("RoInitialize");

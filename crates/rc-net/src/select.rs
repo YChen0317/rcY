@@ -871,6 +871,7 @@ mod tests {
             // Host binds IPv4 + IPv6 loopback sockets so one simulates a virtual
             // overlay direct path and the other simulates a verified physical LAN path.
             let host = Endpoint::builder(presets::Minimal)
+                .transport_config(crate::net::meet_transport_config())
                 .relay_mode(RelayMode::Disabled)
                 .clear_ip_transports()
                 .bind_addr("127.0.0.1:0")
@@ -917,6 +918,7 @@ mod tests {
             );
             let selector = Arc::new(TestRoutes { prefer, discovered: AtomicBool::new(false) });
             let client = Endpoint::builder(presets::Minimal)
+                .transport_config(crate::net::transport_config())
                 .relay_mode(RelayMode::Disabled)
                 .clear_ip_transports()
                 .bind_addr("127.0.0.1:0")
@@ -980,7 +982,31 @@ mod tests {
             recv.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"pong");
 
-            let (host, _hconn) = tokio::time::timeout(Duration::from_secs(2), host_task).await.unwrap().unwrap();
+            let (host, hconn) = tokio::time::timeout(Duration::from_secs(2), host_task).await.unwrap().unwrap();
+            assert!(conn.stats().frame_rx.ack_frequency > 0);
+            assert!(hconn.stats().frame_rx.ack_frequency > 0);
+            let client_lan_path = conn.paths().iter().find(|p| p.is_selected()).unwrap().id();
+            assert_ne!(client_lan_path, iroh::endpoint::PathId::ZERO);
+            let client_bbr = conn
+                .congestion_state(client_lan_path)
+                .unwrap()
+                .into_any()
+                .downcast::<crate::cc::WirelessBbr3>()
+                .unwrap();
+            assert_eq!(client_bbr.ack_frequency, Some((0, Duration::from_millis(2))));
+            let server_lan_path = hconn
+                .paths()
+                .iter()
+                .find(|p| p.id() != iroh::endpoint::PathId::ZERO)
+                .expect("server should have a non-zero LAN path")
+                .id();
+            let server_bbr = hconn
+                .congestion_state(server_lan_path)
+                .unwrap()
+                .into_any()
+                .downcast::<crate::cc::WirelessBbr3>()
+                .unwrap();
+            assert_eq!(server_bbr.ack_frequency, Some((0, Duration::from_millis(2))));
             client.close().await;
             host.close().await;
         });

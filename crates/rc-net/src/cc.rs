@@ -172,6 +172,9 @@ pub struct WirelessBbr3 {
     last_loss_forwarded: bool,
     prev_inner_cwnd: u64,
     probe_rtt_drain_until: Option<Instant>,
+    // Observe the actual ACK_FREQUENCY parameters supplied by noq on this path.
+    #[cfg(test)]
+    pub(crate) ack_frequency: Option<(u64, Duration)>,
 }
 
 impl Clone for WirelessBbr3 {
@@ -187,6 +190,8 @@ impl Clone for WirelessBbr3 {
             last_loss_forwarded: self.last_loss_forwarded,
             prev_inner_cwnd: self.prev_inner_cwnd,
             probe_rtt_drain_until: self.probe_rtt_drain_until,
+            #[cfg(test)]
+            ack_frequency: self.ack_frequency,
         }
     }
 }
@@ -205,6 +210,8 @@ impl WirelessBbr3 {
             last_loss_forwarded: false,
             prev_inner_cwnd,
             probe_rtt_drain_until: None,
+            #[cfg(test)]
+            ack_frequency: None,
         }
     }
 
@@ -370,6 +377,10 @@ impl Controller for WirelessBbr3 {
         ack_eliciting_threshold: u64,
         requested_max_ack_delay: Duration,
     ) {
+        #[cfg(test)]
+        {
+            self.ack_frequency = Some((ack_eliciting_threshold, requested_max_ack_delay));
+        }
         self.inner
             .on_ack_frequency_update(ack_eliciting_threshold, requested_max_ack_delay);
     }
