@@ -2298,3 +2298,63 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
 
     Ok(())
 }
+
+/// Model a relay-first connection after the LAN path becomes available. The peers
+/// need not agree about which path to prefer while switching.
+#[test]
+fn path_acks_follow_the_probed_path() -> TestResult {
+    let client = ["[::1:1]:1".parse()?, "[::1:2]:1".parse()?];
+    let server = ["[::2:1]:1".parse()?, "[::2:2]:1".parse()?];
+    let mut routes = ManyToManyRouting::simple_symmetric(client, server);
+    for dst in [client[0], server[0]] {
+        routes
+            .latency_by_destination
+            .insert(dst, Duration::from_millis(30));
+    }
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery()
+        .with_routes(routes)
+        .connect();
+    let relay = PathId::ZERO;
+    let lan = pair.open_path(
+        Client,
+        FourTuple::from_remote(server[1]),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.set_path_status(Client, relay, PathStatus::Backup)?;
+    let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+
+    for (relay_status, lan_status) in [
+        (PathStatus::Available, PathStatus::Available),
+        (PathStatus::Backup, PathStatus::Available),
+        (PathStatus::Available, PathStatus::Backup),
+    ] {
+        pair.set_path_status(Server, relay, relay_status)?;
+        pair.set_path_status(Server, lan, lan_status)?;
+        pair.drive();
+        let ack_count =
+            |pair: &mut ConnPair, path| pair.path_stats(Server, path).unwrap().frame_tx.path_acks;
+        let relay_acks = ack_count(&mut pair, relay);
+        let lan_acks = ack_count(&mut pair, lan);
+        let mut tick = pair.time;
+        let mut peak_rtt = Duration::ZERO;
+        for _ in 0..32 {
+            tick += Duration::from_millis(500);
+            pair.time = tick;
+            pair.ping_path(Client, relay)?;
+            pair.ping_path(Server, relay)?;
+            assert_eq!(pair.send_stream(Client, stream).write(&[1; 3000])?, 3000);
+            pair.drive();
+            peak_rtt = peak_rtt.max(pair.path_stats(Client, lan).unwrap().rtt);
+        }
+        let relay_acks = ack_count(&mut pair, relay) - relay_acks;
+        let lan_acks = ack_count(&mut pair, lan) - lan_acks;
+        info!(?relay_status, ?lan_status, ?peak_rtt, relay_acks, lan_acks);
+        assert!(peak_rtt < Duration::from_millis(5), "LAN RTT: {peak_rtt:?}");
+        assert!(relay_acks >= 32);
+        assert!(lan_acks >= 32);
+    }
+    Ok(())
+}

@@ -309,6 +309,8 @@ pub struct Bbr3 {
     /// equivalent to C.pacing_rate: The current pacing rate for a BBR flow, which controls
     /// inter-packet spacing.
     pacing_rate: f64,
+    /// Whether a measured RTT has replaced the startup pacing placeholder.
+    has_seen_rtt: bool,
     /// equivalent to C.send_quantum: The maximum size of a data aggregate scheduled and
     /// transmitted together as a unit, e.g., to amortize per-packet transmission overheads.
     send_quantum: u64,
@@ -619,6 +621,7 @@ impl Bbr3 {
             cycle_count: 0,
             cwnd: initial_cwnd,
             pacing_rate,
+            has_seen_rtt: false,
             send_quantum: 2 * smss, /* we start high, but it will be adjusted in set_send_quantum <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3> */
             pacing_gain: startup_pacing_gain,
             startup_pacing_gain,
@@ -1676,6 +1679,13 @@ impl Bbr3 {
             && let Some(p) = self.packets[space as usize].get_mut(p_index)
         {
             p.acknowledged = true;
+            // The path estimator is updated after on_end_acks. Use this ACK directly
+            // to replace the 1 ms placeholder once, before STARTUP's raise-only rule.
+            if !self.has_seen_rtt && now > p.send_time {
+                let rtt_secs = (now - p.send_time).as_secs_f64();
+                self.pacing_rate = self.startup_pacing_gain * self.initial_cwnd as f64 / rtt_secs;
+                self.has_seen_rtt = true;
+            }
             if let Some(mut rate_sample) = self.rs {
                 rate_sample.rtt = now - p.send_time;
                 if is_newest_packet {
@@ -1740,7 +1750,9 @@ impl Bbr3 {
         if largest_packet_num_acked.is_some() {
             if self.app_limited != 0 && self.delivered > self.app_limited {
                 self.app_limited = 0;
-            } else if app_limited {
+            }
+            // This ACK may also start a new application-limited period.
+            if app_limited {
                 self.app_limited = Ord::max(self.delivered + self.inflight, 1);
             }
             let round_count = self.round_count;
@@ -2204,6 +2216,93 @@ mod test {
             }
             panic!("simulation exceeded {max_iters} iterations without reaching the target state");
         }
+    }
+
+    #[test]
+    fn first_app_limited_ack_replaces_startup_pacing_placeholder() {
+        for zero_first in [false, true] {
+            let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+            // The connection updates its RTT estimator *after* dispatching the ACK.
+            let rtt = RttEstimator::new(Duration::from_millis(333));
+            let base = Instant::now();
+            let mut exchange = |pn, millis| {
+                let sent = base + Duration::from_secs(pn);
+                let now = sent + Duration::from_millis(millis);
+                bbr.on_packet_sent(sent, 1200, pn, SpaceKind::Data);
+                bbr.on_ack(now, sent, 1200, pn, SpaceKind::Data, true, &rtt);
+                bbr.on_end_acks(now, 0, true, Some(pn), SpaceKind::Data);
+                bbr.metrics().pacing_rate
+            };
+            if zero_first {
+                assert_eq!(exchange(0, 0), Some(33_276_000));
+            }
+            assert_eq!(exchange(1, 40), Some(831_900));
+            assert_eq!(exchange(2, 80), Some(831_900));
+        }
+    }
+
+    #[test]
+    fn keepalives_preserve_bandwidth_on_resume() {
+        const RTT_NS: u64 = 1_000_000;
+        const MSS: u64 = 1200;
+        const BW: f64 = 2_400_000.0;
+        let config = Bbr3Config {
+            probe_rng_seed: Some([1; 16]),
+            ..Default::default()
+        };
+        let mut sim = Sim::new(config, MSS, BW, RTT_NS);
+        let mut exchange = |count: u64, size: u16, limited: bool, interval_ns: u64| {
+            let sent = sim.at(sim.now_ns);
+            let now = sim.at(sim.now_ns + RTT_NS);
+            let packets = sim.pn..sim.pn + count;
+            for pn in packets.clone() {
+                sim.bbr.on_packet_sent(sent, size, pn, SpaceKind::Data);
+            }
+            for pn in packets {
+                sim.bbr.on_ack(
+                    now,
+                    sent,
+                    size.into(),
+                    pn,
+                    SpaceKind::Data,
+                    limited,
+                    &sim.rtt_est,
+                );
+            }
+            sim.pn += count;
+            sim.now_ns += interval_ns;
+            sim.bbr
+                .on_end_acks(now, 0, limited, Some(sim.pn - 1), SpaceKind::Data);
+            sim.bbr.metrics().bandwidth_estimate
+        };
+
+        // Fill the pipe with two packets per ACK, then idle for three minutes.
+        for _ in 0..7 {
+            exchange(2, MSS as u16, false, RTT_NS);
+        }
+        let before = exchange(2, MSS as u16, true, RTT_NS);
+        assert_eq!(before, Some(19_200_000));
+        for _ in 0..360 {
+            exchange(1, 40, true, 500_000_000);
+        }
+        let after = sim.bbr.metrics().bandwidth_estimate;
+
+        // Resume a backlogged sender for 100 ms at the controller's pacing rate.
+        let start = sim.now_ns;
+        let delivered = sim.bbr.delivered;
+        sim.run(
+            10_000,
+            |_| ControlFlow::Continue(()),
+            |_, now, _, _| {
+                if now >= start + 100_000_000 {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        let bytes = sim.bbr.delivered - delivered;
+        assert_eq!(after, before);
+        assert!(bytes >= 200_000, "only {bytes} bytes delivered after idle");
     }
 
     #[test]

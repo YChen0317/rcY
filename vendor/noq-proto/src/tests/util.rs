@@ -1913,6 +1913,7 @@ pub(super) struct ManyToManyRouting {
     server_routes: Vec<(SocketAddr, usize)>,
     /// The one-way latency from client to server *and* server to client.
     latency: Duration,
+    pub(super) latency_by_destination: BTreeMap<SocketAddr, Duration>,
 }
 
 impl From<ManyToManyRouting> for Routing {
@@ -1922,6 +1923,13 @@ impl From<ManyToManyRouting> for Routing {
 }
 
 impl ManyToManyRouting {
+    fn latency_to(&self, dst: SocketAddr) -> Duration {
+        self.latency_by_destination
+            .get(&dst)
+            .copied()
+            .unwrap_or(self.latency)
+    }
+
     fn public_server_addr(&self) -> SocketAddr {
         // Return the address that the first client address can send to.
         self.server_routes[0].0
@@ -1945,7 +1953,7 @@ impl ManyToManyRouting {
             RoutingDecision::Deliver {
                 src: client_addr,
                 dst: Some(transmit.destination.ip()),
-                recv_time: now + self.latency,
+                recv_time: now + self.latency_to(transmit.destination),
                 congestion_experienced: false,
             }
         } else {
@@ -1962,7 +1970,7 @@ impl ManyToManyRouting {
             RoutingDecision::Deliver {
                 src: *client_addr,
                 dst: Some(transmit.destination.ip()),
-                recv_time: now + self.latency,
+                recv_time: now + self.latency_to(transmit.destination),
                 congestion_experienced: false,
             }
         }
@@ -1986,7 +1994,7 @@ impl ManyToManyRouting {
             RoutingDecision::Deliver {
                 src: server_addr,
                 dst: Some(transmit.destination.ip()),
-                recv_time: now + self.latency,
+                recv_time: now + self.latency_to(transmit.destination),
                 congestion_experienced: false,
             }
         } else {
@@ -2003,7 +2011,7 @@ impl ManyToManyRouting {
             RoutingDecision::Deliver {
                 src: *server_addr,
                 dst: Some(transmit.destination.ip()),
-                recv_time: now + self.latency,
+                recv_time: now + self.latency_to(transmit.destination),
                 congestion_experienced: false,
             }
         }
@@ -2060,6 +2068,7 @@ impl ManyToManyRouting {
             client_routes,
             server_routes,
             latency: Duration::from_millis(1),
+            latency_by_destination: BTreeMap::new(),
         }
     }
 
@@ -2087,6 +2096,7 @@ impl ManyToManyRouting {
             client_routes,
             server_routes,
             latency: Duration::from_millis(1),
+            latency_by_destination: BTreeMap::new(),
         }
     }
 

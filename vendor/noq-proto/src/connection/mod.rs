@@ -1505,8 +1505,13 @@ impl Connection {
                 // A new datagram needs to be started.
                 transmit.segment_size()
             };
-            let can_send =
-                self.space_can_send(space_id, path_id, max_packet_size, connection_close_pending);
+            let can_send = self.space_can_send(
+                space_id,
+                path_id,
+                max_packet_size,
+                connection_close_pending,
+                scheduling_info,
+            );
             let needs_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
             let space_will_send = {
                 if scheduling_info.is_abandoned {
@@ -1522,9 +1527,8 @@ impl Connection {
                 } else if can_send.close && scheduling_info.may_send_close {
                     // This is the best path to send a CONNECTION_CLOSE on.
                     true
-                } else if needs_loss_probe || can_send.space_specific {
-                    // We always send a loss probe or space-specific frames if the path is
-                    // not abandoned.
+                } else if needs_loss_probe || can_send.space_specific || can_send.acks {
+                    // ACKs are path-specific even on a validated backup.
                     true
                 } else {
                     // Anything else we only send if we're the best path for SpaceKind::Data
@@ -1796,9 +1800,20 @@ impl Connection {
                 && let Some(next_space_id) = space_id.next()
                 && max_packet_size > MIN_PACKET_SPACE
                 && self
-                    .space_can_send(space_id, path_id, max_packet_size, connection_close_pending)
+                    .space_can_send(
+                        space_id,
+                        path_id,
+                        max_packet_size,
+                        connection_close_pending,
+                        scheduling_info,
+                    )
                     .is_empty()
-                && self.has_pending_packet(next_space_id, max_packet_size, connection_close_pending)
+                && self.has_pending_packet(
+                    next_space_id,
+                    max_packet_size,
+                    connection_close_pending,
+                    scheduling_info,
+                )
             {
                 // We can append/coalesce the next packet into the current
                 // datagram. Finish the current packet without adding extra padding.
@@ -1932,6 +1947,7 @@ impl Connection {
         current_space_id: SpaceId,
         max_packet_size: usize,
         connection_close_pending: bool,
+        scheduling_info: &PathSchedulingInfo,
     ) -> bool {
         let mut space_id = current_space_id;
         loop {
@@ -1940,6 +1956,7 @@ impl Connection {
                 PathId::ZERO,
                 max_packet_size,
                 connection_close_pending,
+                scheduling_info,
             );
             if !can_send.is_empty() {
                 return true;
@@ -2200,6 +2217,34 @@ impl Connection {
         })
     }
 
+    /// Keep feedback on the measured path, including validated backups. Only a
+    /// data carrier may pick up ACKs for a path that cannot send its own.
+    /// Scheduling and packet construction must agree to avoid empty packets.
+    fn pending_acks_for(
+        &self,
+        space_id: SpaceId,
+        path_id: PathId,
+        info: &PathSchedulingInfo,
+    ) -> impl Iterator<Item = PathId> + '_ {
+        let may_send_data = info.may_send_data;
+        let may_ack = may_send_data || (!info.is_abandoned && self.path_data(path_id).validated);
+        self.spaces[space_id]
+            .number_spaces
+            .iter()
+            .filter_map(move |(&id, pns)| {
+                if !may_ack || !pns.pending_acks.can_send() {
+                    return None;
+                }
+                if id == path_id {
+                    return Some(id);
+                }
+                let can_ack_itself = self.remote_cids.contains_key(&id)
+                    && !self.abandoned_paths.contains(&id)
+                    && self.path(id).is_some_and(|p| p.validated);
+                (may_send_data && !can_ack_itself).then_some(id)
+            })
+    }
+
     /// Indicate what types of frames are ready to send for the given packet number space.
     ///
     /// Only for on-path data.
@@ -2213,8 +2258,8 @@ impl Connection {
         path_id: PathId,
         packet_size: usize,
         connection_close_pending: bool,
+        scheduling_info: &PathSchedulingInfo,
     ) -> SendableFrames {
-        let space = &mut self.spaces[space_id];
         let space_has_crypto = self.crypto_state.has_keys(space_id.encryption_level());
 
         if !space_has_crypto
@@ -2226,7 +2271,12 @@ impl Connection {
             return SendableFrames::empty();
         }
 
-        let mut can_send = space.can_send(path_id, &self.streams);
+        let acks = self
+            .pending_acks_for(space_id, path_id, scheduling_info)
+            .next()
+            .is_some();
+        let space = &mut self.spaces[space_id];
+        let mut can_send = space.can_send(path_id, &self.streams, acks);
 
         // Check for 1RTT space.
         if space_id == SpaceId::Data {
@@ -2241,6 +2291,8 @@ impl Connection {
             can_send |= self.can_send_1rtt(path_id, frame_space_1rtt);
         }
 
+        // Data queued for another path must not block a backup's ACK on its cwnd.
+        can_send.other &= scheduling_info.may_send_data;
         can_send.close = connection_close_pending && space_has_crypto;
 
         can_send
@@ -6109,13 +6161,16 @@ impl Connection {
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
-        let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
-        let space = &mut self.spaces[space_id];
-        let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
-        space
+        self.spaces[space_id]
             .for_path(path_id)
             .pending_acks
             .maybe_ack_non_eliciting();
+        let acks: Vec<_> = self
+            .pending_acks_for(space_id, path_id, scheduling_info)
+            .collect();
+        let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
+        let space = &mut self.spaces[space_id];
+        let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
 
         // HANDSHAKE_DONE
         if !is_0rtt
@@ -6146,26 +6201,18 @@ impl Connection {
         }
 
         // ACK
-        if !scheduling_info.is_abandoned && scheduling_info.may_send_data {
-            for path_id in space
-                .number_spaces
-                .iter_mut()
-                .filter(|(_, pns)| pns.pending_acks.can_send())
-                .map(|(&path_id, _)| path_id)
-                .collect::<Vec<_>>()
-            {
-                Self::populate_acks(
-                    now,
-                    self.receiving_ecn,
-                    path_id,
-                    space_id,
-                    space,
-                    is_multipath_negotiated,
-                    builder,
-                    stats,
-                    space_has_keys,
-                );
-            }
+        for acked_path in acks {
+            Self::populate_acks(
+                now,
+                self.receiving_ecn,
+                acked_path,
+                space_id,
+                space,
+                is_multipath_negotiated,
+                builder,
+                stats,
+                space_has_keys,
+            );
         }
 
         // ACK_FREQUENCY

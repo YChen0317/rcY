@@ -16,20 +16,28 @@ use tracing::warn;
 #[derive(Debug)]
 pub(super) struct Pacer {
     capacity: u64,
-    /// Inputs [`Self::capacity`] was derived from, or `None` if it was derived from a pacing rate.
-    last_window_inputs: Option<WindowInputs>,
+    inputs: CapacityInputs,
     tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
+    /// Whether the last poll asked the caller to arm a pacing timer.
+    blocked: bool,
+    /// A partial burst must not renew its own late credit on every poll.
+    last_wake: Instant,
 }
 
-/// Inputs a window-derived [`Pacer::capacity`] was calculated from.
+/// Changes to the rate can invalidate excess credit even when the bucket size is unchanged.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-struct WindowInputs {
-    /// Congestion window in bytes, after [`rate_limited_window`] has clamped it.
-    window: u64,
-    /// MTU of the path in bytes.
-    mtu: u16,
+enum CapacityInputs {
+    Window {
+        window: u64,
+        mtu: u16,
+        smoothed_rtt: Duration,
+    },
+    Rate {
+        rate: u64,
+        mtu: u16,
+    },
 }
 
 impl Pacer {
@@ -45,10 +53,16 @@ impl Pacer {
         let capacity = optimal_capacity(smoothed_rtt, window, mtu);
         Self {
             capacity,
-            last_window_inputs: Some(WindowInputs { window, mtu }),
+            inputs: CapacityInputs::Window {
+                window,
+                mtu,
+                smoothed_rtt,
+            },
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
+            blocked: false,
+            last_wake: now,
         }
     }
 
@@ -99,17 +113,22 @@ impl Pacer {
         }
 
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
-        let inputs = WindowInputs { window, mtu };
-        if self.last_window_inputs != Some(inputs) {
+        let inputs = CapacityInputs::Window {
+            window,
+            mtu,
+            smoothed_rtt,
+        };
+        if self.inputs != inputs {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
             // here we cap the number of bytes sent at once during a burst
             self.tokens = self.capacity.min(self.tokens);
-            self.last_window_inputs = Some(inputs);
+            self.inputs = inputs;
         }
 
-        // if we can already send a packet, there is no need for delay
-        if self.tokens >= bytes_to_send {
+        // Revisit the budget after time has passed, even if late credit remains.
+        if self.tokens >= bytes_to_send && now <= self.prev {
+            self.blocked = false;
             return None;
         }
 
@@ -131,13 +150,7 @@ impl Pacer {
 
         let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
         let new_tokens = (window as f64 * 1.25 * elapsed_rtts).round() as u64;
-        self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
-
-        // In the unlikely event that we're getting polled faster than tokens are generated, ensure
-        // that `elapsed_rtts` can grow until we make progress.
-        if new_tokens > 0 {
-            self.prev = now;
-        }
+        self.refill(now, time_elapsed, new_tokens, mtu);
 
         // if we can already send a packet, there is no need for delay
         if self.tokens >= bytes_to_send {
@@ -149,6 +162,7 @@ impl Pacer {
             .unwrap_or(Duration::MAX)
             / window;
 
+        self.blocked = true;
         // divisions come before multiplications to prevent overflow
         // this is the time at which the pacing window becomes empty
         Some((unscaled_delay / 5) * 4)
@@ -176,14 +190,12 @@ impl Pacer {
         }
         .max(1);
 
-        let capacity = rate_capacity(rate, mtu);
-        if capacity != self.capacity {
-            self.capacity = capacity;
-            // here we cap the number of bytes sent at once during a burst
+        let inputs = CapacityInputs::Rate { rate, mtu };
+        if self.inputs != inputs {
+            self.capacity = rate_capacity(rate, mtu);
             self.tokens = self.capacity.min(self.tokens);
+            self.inputs = inputs;
         }
-        // Invalidate the window path's cache: its inputs no longer describe `capacity`.
-        self.last_window_inputs = None;
 
         let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
             warn!("received a timestamp early than a previous recorded time, ignoring");
@@ -191,13 +203,7 @@ impl Pacer {
         });
         let new_tokens = (rate as f64 * time_elapsed.as_secs_f64()) as u64;
 
-        // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
-        // pay for a single byte is carried over rather than discarded. Without this, a slow
-        // rate polled frequently would never accumulate anything.
-        if new_tokens > 0 {
-            self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
-            self.prev = now;
-        }
+        self.refill(now, time_elapsed, new_tokens, mtu);
 
         // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
         // still released eventually, rather than waiting for a level the bucket never reaches.
@@ -209,15 +215,35 @@ impl Pacer {
         // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
         // the same interval on every poll and never retire, stalling the connection.
         let deficit = target - self.tokens;
+        self.blocked = true;
         Some(Duration::from_secs_f64(deficit as f64 / rate as f64))
+    }
+
+    fn refill(&mut self, now: Instant, elapsed: Duration, new_tokens: u64, mtu: u16) {
+        // A coarse timer can wake us several burst intervals late. Keep the bytes earned
+        // while blocked, up to the packet limit, without increasing the normal idle burst.
+        let limit = if self.blocked && elapsed <= MAX_PACING_WAIT {
+            self.last_wake = now;
+            MAX_BURST_SIZE * u64::from(mtu)
+        } else if now.saturating_duration_since(self.last_wake) <= MAX_PACING_WAIT {
+            // Subsequent polls can spend late credit but cannot grow it further.
+            self.capacity.max(self.tokens)
+        } else {
+            self.capacity
+        };
+        self.blocked = false;
+        self.tokens = self.tokens.saturating_add(new_tokens).min(limit);
+        // Keep fractional time until it pays for at least one byte at slow rates.
+        if new_tokens > 0 {
+            self.prev = now;
+        }
     }
 }
 
 /// Calculates a pacer capacity for a pacing rate
 ///
 /// Burst intervals trade distributing datagrams over time against waking the connection up more
-/// often than user-space timer accuracy can service; overshooting one by more than 25% loses the
-/// tokens for the extra elapsed time.
+/// often than user-space timer accuracy can service.
 fn rate_capacity(pacing_rate: u64, mtu: u16) -> u64 {
     let mtu = u64::from(mtu);
     let bytes_in =
@@ -265,6 +291,9 @@ fn rate_limited_window(
 
 /// Period of traffic to batch together on a reasonably fast connection
 const TARGET_BURST_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Treat waits longer than two coarse Windows ticks as idle time.
+const MAX_PACING_WAIT: Duration = Duration::from_millis(32);
 
 /// Maximum period of traffic to batch together on a slow connection
 ///
@@ -441,6 +470,114 @@ mod tests {
             sent + slack >= expected,
             "emitted {sent} bytes in {SECONDS}s, underrunning pacing_rate {expected}"
         );
+    }
+
+    #[test]
+    fn coarse_timer_preserves_pacing_rate() {
+        // A 15.625 ms Windows tick wakes us long after the normal 2 ms budget is full.
+        let tick = Duration::from_micros(15_625);
+        let rtt = Duration::from_millis(50);
+        let window = 500_000; // window / RTT * 1.25 = TEST_PACING_RATE
+        let mtu = 1500;
+        let start = Instant::now();
+        let mut sent = [0; 2];
+        for (total, metrics) in sent.iter_mut().zip([
+            paced_metrics(window, TEST_PACING_RATE, 3000),
+            unpaced_metrics(window),
+        ]) {
+            let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+            burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics).unwrap();
+            for i in 1..=64 {
+                let (delay, burst) =
+                    burst_until_blocked(&mut pacer, rtt, mtu, start + tick * i, &metrics).unwrap();
+                assert!(delay < tick);
+                *total += burst;
+            }
+        }
+        for total in sent {
+            assert!(
+                total.abs_diff(TEST_PACING_RATE) < u64::from(mtu),
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn late_credit_expires_and_respects_rate_changes() {
+        let rtt = Duration::from_millis(50);
+        let window = 500_000;
+        let mtu = 1500;
+        let start = Instant::now();
+        let tick = Duration::from_millis(16);
+        for metrics in [
+            paced_metrics(window, TEST_PACING_RATE, 3000),
+            unpaced_metrics(window),
+        ] {
+            let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+            // No timer was armed during this first interval.
+            let (_, burst) =
+                burst_until_blocked(&mut pacer, rtt, mtu, start + tick, &metrics).unwrap();
+            assert!(burst <= pacer.capacity);
+
+            let late = start + tick * 2;
+            assert_eq!(pacer.delay(rtt, mtu.into(), mtu, late, &metrics), None);
+            let credit = pacer.tokens;
+            assert!(credit > pacer.capacity);
+            assert_eq!(pacer.delay(rtt, mtu.into(), mtu, late, &metrics), None);
+            assert_eq!(pacer.tokens, credit);
+
+            let idle = late + Duration::from_secs(1);
+            let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, idle, &metrics).unwrap();
+            assert!(burst <= pacer.capacity);
+            // A stale timer is not a reason to grant a larger burst, either.
+            let idle = idle + Duration::from_secs(1);
+            let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, idle, &metrics).unwrap();
+            assert!(burst <= pacer.capacity);
+
+            let wake = idle + tick;
+            assert_eq!(pacer.delay(rtt, mtu.into(), mtu, wake, &metrics), None);
+            let slow = paced_metrics(window, TEST_PACING_RATE / 10, 3000);
+            let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, wake, &slow).unwrap();
+            assert!(burst <= pacer.capacity);
+        }
+    }
+
+    #[test]
+    fn short_polls_do_not_extend_late_credit() {
+        let start = Instant::now();
+        let rtt = Duration::from_millis(50);
+        let window = 300_000;
+        let mtu = 1500;
+        let tick = Duration::from_millis(16);
+        for explicit in [false, true] {
+            let fast = if explicit {
+                paced_metrics(window, 7_500_000, 3000)
+            } else {
+                unpaced_metrics(window)
+            };
+            for slow_down in [false, true] {
+                let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+                burst_until_blocked(&mut pacer, rtt, mtu, start, &fast).unwrap();
+                let wake = start + tick;
+                assert_eq!(pacer.delay(rtt, mtu.into(), mtu, wake, &fast), None);
+                assert!(pacer.tokens > pacer.capacity);
+                if slow_down {
+                    // Both rates yield the same 10-MTU bucket.
+                    let slow = if explicit {
+                        paced_metrics(window, 1_500_000, 3000)
+                    } else {
+                        unpaced_metrics(window)
+                    };
+                    pacer.delay(rtt * 4, mtu.into(), mtu, wake, &slow);
+                } else {
+                    for i in 1..=3 {
+                        pacer.on_transmit(mtu);
+                        pacer.delay(rtt, mtu.into(), mtu, wake + i * tick, &fast);
+                    }
+                }
+                assert!(pacer.tokens <= pacer.capacity, "{pacer:?}");
+            }
+        }
     }
 
     #[test]
