@@ -60,7 +60,8 @@ jobs:
       - run: python3 tools/plugins.py check
       - run: cargo test --locked -p rcy-kvm-plugin -p rcy-ssh-plugin -p rcy-files-plugin
       - run: cargo test --locked -p rc-proto --test crate_dag
-      - run: cargo test --locked -p rc-net --lib -- cc::tests:: fast_acks quic_multipath_hot_migrates
+      - run: |
+          cargo test --locked -p rc-net --lib -- cc::tests:: fast_acks quic_multipath_hot_migrates
       - run: cargo test --locked -p rc-viewer --test queued_repair
       - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
       - run: cargo check --locked -p remote-control --no-default-features
