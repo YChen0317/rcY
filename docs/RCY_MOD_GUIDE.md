@@ -313,7 +313,7 @@ remote-control sync laptop ./work/notes --remote-subdir projects/notes --include
 - Android 發行包沿用 `com.rc.android`，不同簽章無法直接覆蓋安裝。解除安裝會清除應用資料。並行測試可用 `com.rc.android.debug`。含 Android 的發行與演練都需要 `ANDROID_KEYSTORE_B64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD`，並核對簽章憑證指紋。金鑰與密碼應離線分開備份，切勿提交至倉庫。
 - 在「設定 → 軟體更新」選擇通道。Stable（預設）只接收正式版，Pre-release 同時接收正式版和預發行版，按版本號選擇相容的最高版本。切回 Stable 不降版。啟動、切換通道及手動檢查都會讀取 [rcY Releases](https://github.com/YChen0317/rcY/releases)。可查看更新說明、立即更新或將同一版本的提醒延後 24 小時。
 - 自動更新預設關閉。開啟後會下載並校驗安裝包，等遠端工作階段和檔案傳輸結束再安裝。依系統提示授權。Linux 交由系統套件安裝程式處理。iOS 匯出未簽名的 IPA，需重新簽名並側載。下載或校驗失敗可在原處重試。
-- Android 讀取對應標籤的 `latest.json`，要求簽章一致且版本碼遞增。rcY 從 `0.1.1` 開始獨立編號。Android 版本碼從 `100400000` 起算，`0.2.0` 對應 `100600099`，可覆蓋同簽章的 `0.1.2`（`100500299`）和 `0.1.1`（`100500199`）。
+- Android 讀取對應標籤的 `latest.json`，要求簽章一致且版本碼遞增。rcY 從 `0.1.1` 開始獨立編號。Android 版本碼從 `100400000` 起算，`0.2.2` 對應 `100600299`，可覆蓋同簽章的 `0.2.1-rc.1`（`100600101`）和 `0.2.0`（`100600099`）。
 - 桌面本機更新信任 GitHub 的 HTTPS 發行來源，核對資產大小、GitHub 提供的 SHA-256 和同一標籤的 `SHA256SUMS`。這些摘要來自同一來源。Windows 未配置 `UPDATE_PUBLIC_KEY_HEX` 時停用命令列和遠端更新。將來啟用時需配對保管 Ed25519 私鑰 `UPDATE_SIGNING_KEY`，並先測試簽章、篡改及降版拒絕。`latest.json` 可同時包含 Android 和 Windows 的更新資料。未設定桌面簽章私鑰時會省略 Windows 資料。macOS、Linux 不讀取此清單。Windows 套件未做 Authenticode 簽章，macOS 採臨時簽章。
 - [中繼映像](../.github/workflows/rc-relay-docker.yml) 使用獨立的 `relay-v<工作區版本>` 標籤，發布到 `ghcr.io/ychen0317/rc-relay`。手動留空只建置。候選版不更新 `latest`。Windows 和 Android 選用的 EasyTier 外掛仍由 [上游外掛倉庫](https://github.com/Peteroooooooo/rc-easytier-plugin) 與其 CNB 鏡像提供。
 

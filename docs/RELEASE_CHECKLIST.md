@@ -5,7 +5,7 @@
 ## 1. 冻结版本和构建来源
 
 - [ ] 核对主线提交、工作区和锁定文件。用 `git diff --check`、`cargo metadata --locked --no-deps --format-version 1` 和 `python3 -I .github/scripts/test-release.py` 检查格式、依赖和发布脚本。离线测试需要 PyYAML、Bash、Git、Node.js、jq。
-- [ ] 核实已分发的最高同签名 Android 版本。从 `0.1.1` 开始，Gradle 和发布清单共用 `gradle.properties` 中的版本码基数 `100400000`。核对 `0.2.0` 的版本码为 `100600099`，高于 `0.1.2` 的 `100500299`。
+- [ ] 核实已分发的最高同签名 Android 版本。从 `0.1.1` 开始，Gradle 和发布清单共用 `gradle.properties` 中的版本码基数 `100400000`。核对 `0.2.2` 的版本码为 `100600299`，高于 `0.2.1-rc.1` 的 `100600101` 和 `0.2.0` 的 `100600099`。
 - [ ] [rcY CI](../.github/workflows/rcy-ci.yml) 使用候选提交，手动选择 `target=all`。检查 Windows、macOS、Linux 和 Android 日志、忽略项和调试包。确认运行了同步、KVM、剪贴板、隐私、WSL、后台流及旧 Android 固定报文测试。
 - [ ] [Release](../.github/workflows/release.yml) 使用同一提交，选择 `target=rcy`，**tag 留空**。核对四项 Android 签名凭据已就绪，见[使用指南](RCY_MOD_GUIDE.md#發行與更新來源)。签名失败、任何平台失败或作业被取消均不能放行。确认没有新增 GitHub 标签和 Release。
 
