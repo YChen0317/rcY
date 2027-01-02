@@ -21,7 +21,7 @@
   </picture>
 </div>
 
-**rcY 0.2.0** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Download the matching package from [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
+**rcY 0.2.2** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Download the matching package from [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
 
 On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Sync](plugins/README.md). Upgrade both ends together to keep SSH sessions independent of desktop drag and drop. Android can remember virtual displays and scaling. See the [rcY guide](docs/RCY_MOD_GUIDE.md) and [release checklist](docs/RELEASE_CHECKLIST.md), both in Chinese.
 
@@ -38,10 +38,10 @@ Starting with `v0.2.0`, filenames include the full version and any suffix such a
 
 | Device | Installation and use |
 | --- | --- |
-| Windows 10 / 11 x64 | Download `rcY-v0.2.0-windows-x64.exe`. Before enabling startup or installing the service, copy it to a permanent folder as `remote-control.exe` and run it there. Install the background service from Settings to interact with elevated windows, UAC prompts or the sign-in screen. Lock-screen control requires a device in My Devices |
-| [macOS 13+](docs/guides/macos.md) (beta, guide in Chinese) | Choose `rcY-v0.2.0-macos-arm64.zip` for Apple silicon or the `macos-x64` ZIP for Intel. Extract `rcY-v0.2.0.app`, rename it to `Remote Control.app` and move it to Applications before launching. Grant Screen Recording and Accessibility on the host. Enable login startup for menu bar access |
+| Windows 10 / 11 x64 | Download `rcY-v0.2.2-windows-x64.exe`. Before enabling startup or installing the service, copy it to a permanent folder as `remote-control.exe` and run it there. Install the background service from Settings to interact with elevated windows, UAC prompts or the sign-in screen. Lock-screen control requires a device in My Devices |
+| [macOS 13+](docs/guides/macos.md) (beta, guide in Chinese) | Choose `rcY-v0.2.2-macos-arm64.zip` for Apple silicon or the `macos-x64` ZIP for Intel. Extract `rcY-v0.2.2.app`, rename it to `Remote Control.app` and move it to Applications before launching. Grant Screen Recording and Accessibility on the host. Enable login startup for menu bar access |
 | [Linux](apps/remote-control/src/linux/PACKAGING.md) (beta) | Choose an `amd64` or `arm64` package, such as `rcY-v0.2.0-linux-amd64-desktop.deb`. Use `desktop` for X11 and Wayland, `desktop-legacy` for older X11 systems, or `headless` for terminal and file transfer |
-| [Android 10+](docs/guides/android.en.md) | Install `rcY-v0.2.0-android-arm64.apk` on an arm64 device. Use the window hub, trackpad, direct touch, hardware keyboard and mouse, virtual gamepad or custom key layouts |
+| [Android 10+](docs/guides/android.en.md) | Install `rcY-v0.2.2-android-arm64.apk` on an arm64 device. Use the window hub, trackpad, direct touch, hardware keyboard and mouse, virtual gamepad or custom key layouts |
 | [iOS / iPadOS 16+](docs/guides/ios.en.md) (beta) | Sign and sideload `rcY-v0.2.0-ios-arm64-unsigned.ipa`. Supports Picture in Picture, Apple Pencil and external keyboards and mice on iPad |
 
 1. Open the lobby on the host. On the same LAN, select the computer on the controller. Across networks, paste or scan the host's `rc1…` connection code.
@@ -147,7 +147,7 @@ Describe the devices involved, the action, the expected result and any behavior 
 - Open **Settings → Software Update** to check [rcY Releases](https://github.com/YChen0317/rcY/releases) and read release notes. Stable (default) offers final versions. Pre-release includes both channels. Switching back never downgrades rcY. Checks run at launch, on channel changes and on request. Update now or set a reminder.
 - Automatic updates are off by default. When enabled, rcY downloads and verifies a compatible package, then waits for sessions and transfers to finish. Approve installation when prompted. Linux uses the system package installer. On iOS, export the IPA, sign it and sideload it. Windows builds have no Authenticode signature. macOS bundles use ad hoc signing and are not notarized.
 - For manual installs, verify the download against `SHA256SUMS`. Before switching builds, stop sync, exit the app and stop any related background services. Keep the old build and a matching configuration backup. To roll back, restore both and recover overwritten files separately. See [Upgrade and rollback (Chinese)](docs/RCY_MOD_GUIDE.md#升級與回退).
-- The Android release uses `com.rc.android`. In-app updates require the same certificate and a higher version code. The version code for `0.2.0` is `100600099`, higher than `100500299` for `0.1.2` and `100500199` for `0.1.1`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
+- The Android release uses `com.rc.android`. In-app updates require the same certificate and a higher version code. The version code for `0.2.2` is `100600299`, higher than `100600101` for `0.2.1-rc.1` and `100600099` for `0.2.0`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
 - EasyTier is an optional external plugin. Windows and Android still use the [upstream plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) and its CNB mirror. These sources distribute only the plugin.
 - rcY is a fork of [Remote Control](https://github.com/Peteroooooooo/remote-control) under [AGPL-3.0](LICENSE). Find the corresponding source under [rcY tags](https://github.com/YChen0317/rcY/tags).
 - Report vulnerabilities privately following the [security policy](SECURITY.md).

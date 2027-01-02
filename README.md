@@ -21,7 +21,7 @@
   </picture>
 </div>
 
-**rcY 0.2.0**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下载对应安装包。上游安装包不含 rcY 扩展。
+**rcY 0.2.2**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下载对应安装包。上游安装包不含 rcY 扩展。
 
 Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远程文件与同步](plugins/README.md)。两端建议同时升级，避免结束桌面拖放时连带中断同一主机的 SSH。Android 支持虚拟屏与缩放记忆。详见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md) 和[发布验收清单](docs/RELEASE_CHECKLIST.md)。
 
@@ -38,10 +38,10 @@ Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远
 
 | 设备 | 安装与用途 |
 | --- | --- |
-| Windows 10 / 11 x64 | 下载 `rcY-v0.2.0-windows-x64.exe`。先复制到固定目录，命名为 `remote-control.exe`，从这里启动后再设置开机自启或安装服务。控制管理员窗口、UAC 或登录界面需要在设置中安装后台服务。锁屏控制仅对「我的设备」开放 |
-| [macOS 13+](docs/guides/macos.md)（测试版） | Apple 芯片选 `rcY-v0.2.0-macos-arm64.zip`，Intel 选 `macos-x64` 包。解压后把 `rcY-v0.2.0.app` 改名为 `Remote Control.app`，拖入「应用程序」再启动。作为被控端需授权录屏和辅助功能，登录后可在菜单栏常驻 |
+| Windows 10 / 11 x64 | 下载 `rcY-v0.2.2-windows-x64.exe`。先复制到固定目录，命名为 `remote-control.exe`，从这里启动后再设置开机自启或安装服务。控制管理员窗口、UAC 或登录界面需要在设置中安装后台服务。锁屏控制仅对「我的设备」开放 |
+| [macOS 13+](docs/guides/macos.md)（测试版） | Apple 芯片选 `rcY-v0.2.2-macos-arm64.zip`，Intel 选 `macos-x64` 包。解压后把 `rcY-v0.2.2.app` 改名为 `Remote Control.app`，拖入「应用程序」再启动。作为被控端需授权录屏和辅助功能，登录后可在菜单栏常驻 |
 | [Linux](apps/remote-control/src/linux/PACKAGING.md)（测试版） | 选 `amd64` 或 `arm64` 包，如 `rcY-v0.2.0-linux-amd64-desktop.deb`。`desktop` 支持 X11 和 Wayland，`desktop-legacy` 面向较旧的 X11 系统，`headless` 提供终端和文件传输 |
-| [Android 10+](docs/guides/android.md) | arm64 设备安装 `rcY-v0.2.0-android-arm64.apk`。支持导播台、触控板、直触、外接键鼠、虚拟手柄和键位布局 |
+| [Android 10+](docs/guides/android.md) | arm64 设备安装 `rcY-v0.2.2-android-arm64.apk`。支持导播台、触控板、直触、外接键鼠、虚拟手柄和键位布局 |
 | [iOS / iPadOS 16+](docs/guides/ios.md)（测试版） | 下载 `rcY-v0.2.0-ios-arm64-unsigned.ipa` 后自行签名安装。支持画中画、Apple Pencil 和 iPad 外接键鼠 |
 
 1. 在被控电脑打开大厅。同一局域网内，在主控端找到电脑并点「控制」。跨网络可复制 `rc1…` 连接码，主控端粘贴或扫码。
@@ -127,7 +127,7 @@ Codex 按 [AGENTS.md](AGENTS.md) 协作。用其他助手时可以附上这份�
 - 在「设置 → 软件更新」查看 [rcY Releases](https://github.com/YChen0317/rcY/releases) 的适用版本和更新说明。默认 Stable 只接收正式版，Pre-release 同时接收正式版和预发布版，切回 Stable 不降级。启动和切换通道时自动检查，也可以手动检查、立即更新或稍后提醒。
 - 自动更新默认关闭。开启后，下载并校验匹配的安装包，等会话和文件传输结束再安装。按系统提示授权，Linux 通过系统软件安装器更新，iOS 需导出 IPA 重新签名侧载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。
 - 手动下载时，从相应版本的 `SHA256SUMS` 核对文件摘要。换版前先停止同步、退出程序并停止相关后台服务，保留原安装包及对应配置备份。回退时恢复匹配的程序和配置，另行还原已被覆盖的文件。详见[升级与回退](docs/RCY_MOD_GUIDE.md#升級與回退)。
-- Android 发布包为 `com.rc.android`。应用内更新要求同签名且版本码更高。`0.2.0` 的版本码为 `100600099`，高于 `0.1.2` 的 `100500299` 和 `0.1.1` 的 `100500199`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
+- Android 发布包为 `com.rc.android`。应用内更新要求同签名且版本码更高。`0.2.2` 的版本码为 `100600299`，高于 `0.2.1-rc.1` 的 `100600101` 和 `0.2.0` 的 `100600099`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
 - EasyTier 是可选的外部插件。Windows 和 Android 继续使用[上游插件仓库](https://github.com/Peteroooooooo/rc-easytier-plugin)及其 CNB 镜像。这两个来源仅用于插件。
 - rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。对应源码见 [rcY 版本标签](https://github.com/YChen0317/rcY/tags)。
 - 发现安全漏洞请按[安全政策](SECURITY.md)私下报告。
