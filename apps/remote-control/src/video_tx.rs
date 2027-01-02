@@ -304,7 +304,8 @@ impl State {
         target.clamp(MIN_ENCODER_BPS.min(self.max_bps), self.max_bps)
     }
 
-    fn on_native_bw(&mut self, native_bps: u64, queued_peak: usize, tx_bps: u64, now: Instant) {
+    fn on_native_bw(&mut self, native_bps: u64, low_rtt_direct: bool, tx_bps: u64, now: Instant) {
+        let queued_peak = self.tick_queue.peak;
         let floor = MIN_ENCODER_BPS.min(self.max_bps);
         let wire_cap = self.max_bps.saturating_mul(5) / 4;
         let undersupplied_bps = match self.ledger.signal(now) {
@@ -319,8 +320,15 @@ impl State {
         // Keep the high threshold for single peaks. A smaller backlog that
         // persists at the measured rate also needs to drain after a rate drop.
         let queue_pressure_bytes = (self.last_bw_bps / 200).max(32_768) as usize;
-        if (queued_peak >= queue_pressure_bytes && !in_startup) || undersupplied_bps.is_some() {
+        // On a short direct path QUIC paces individual bursts. Lower the
+        // ledger rate only while a queue persists or delivery falls short.
+        // A single large frame must not latch five more low BBR samples.
+        let hard_queue = !in_startup && queued_peak >= queue_pressure_bytes
+            && (!low_rtt_direct || self.tick_queue.delayed(self.last_bw_bps, now));
+        if hard_queue || undersupplied_bps.is_some() {
             self.pressure_until = Some(now + PRESSURE_HOLD);
+        } else if low_rtt_direct {
+            self.pressure_until = None;
         }
         // A brief radio pause can also leave a small queue on an
         // app-limited link. Only reduce the rate for a smaller backlog
@@ -1086,8 +1094,8 @@ impl VideoTx {
         let mut tick = tokio::time::interval(REPORT_EVERY);
         while self.conn.close_reason().is_none() {
             tick.tick().await;
-            let (bw, _kind, rtt) = net::pacing_path(&self.conn);
-            let timeout = Duration::from_secs_f64(rtt.max(0.0) * 2.0 / 1000.0).clamp(FRAME_TIMEOUT, MAX_FRAME_TIMEOUT);
+            let path = net::pacing_path(&self.conn);
+            let timeout = Duration::from_secs_f64(path.rtt_ms.max(0.0) * 2.0 / 1000.0).clamp(FRAME_TIMEOUT, MAX_FRAME_TIMEOUT);
             let now = Instant::now();
             let mut s = self.st.lock().unwrap();
             let before = s.in_flight.len();
@@ -1110,9 +1118,8 @@ impl VideoTx {
             if quiet_for_ctrl_queue {
                 s.tick_queue.record(now, self.queued_bytes());
             }
-            let queued_peak = s.tick_queue.peak;
-            if let Some(native_bps) = bw.filter(|&b| b > 0) {
-                s.on_native_bw(native_bps, queued_peak, tx_bps, now);
+            if let Some(native_bps) = path.bw.filter(|&b| b > 0) {
+                s.on_native_bw(native_bps, path.low_rtt_direct(), tx_bps, now);
             }
             s.tick_queue = QueueSamples::default();
             let red_lv = s.red_ctrl.tick(now_ms);
@@ -1235,6 +1242,83 @@ mod tests {
             pressure_until: None,
             overshoot: 1.0,
         }
+    }
+
+    #[test]
+    fn issue41_five_minutes_of_lan_video_survive_periodic_bbr_dips() {
+        let start = Instant::now();
+        let mut s = active_state(start, 25_000_000);
+        s.max_bps = 20_000_000;
+        let slot = Duration::from_secs_f64(1.0 / 120.0);
+        for i in 0..36_000 {
+            let now = start + slot * i;
+            if i % 12 == 0 {
+                // A large frame briefly queued at the start of each probe,
+                // then drained before the next control tick.
+                let peak = if i % 600 == 0 { 140_000 } else { 0 };
+                s.tick_queue.record(now - REPORT_EVERY / 2, peak);
+                s.tick_queue.record(now, 0);
+                let native = if i % 600 < 72 { 2_000_000 } else { 28_000_000 };
+                s.on_native_bw(native, true, 20_000_000, now);
+                s.tick_queue = QueueSamples::default();
+            }
+            let grant = s.frame_grant(now, slot, 0).unwrap_or_else(|| panic!("skipped slot {i}"));
+            let len = if i % 2 == 0 { 12_000 } else { 29_000 };
+            let layout = ShardLayout::new(len, 1200);
+            let mut sent = s.ledger.commit_frame(now, grant, layout, len).unwrap();
+            let frame = s.start_datagram(now, layout.wire_bytes());
+            s.ledger.shards_sent(now, &mut sent, layout.data_shards());
+            s.on_ack(Ack { frame, recovered: false, resent: false, prev_mask: 0 }, now + Duration::from_millis(2));
+            assert_eq!(s.effective_bps(now), 20_000_000, "slot {i}");
+        }
+        assert_eq!(s.frame, 36_000);
+    }
+
+    #[test]
+    fn issue41_lan_reacts_to_standing_queues_and_releases_pressure_after_drain() {
+        let start = Instant::now();
+        let mut s = active_state(start, 12_500_000);
+        s.max_bps = 10_000_000;
+        let t = start + STARTUP_GRACE + REPORT_EVERY;
+        s.tick_queue.record(t - QUEUE_DELAY, 90_000);
+        s.tick_queue.record(t, 80_000);
+        // A full queue can already have stopped the encoder.
+        s.on_native_bw(4_000_000, true, 0, t);
+        assert_eq!(s.last_bw_bps, 9_375_000);
+        s.tick_queue = QueueSamples::default();
+        s.tick_queue.record(t + REPORT_EVERY, 0);
+        s.on_native_bw(4_000_000, true, 5_000_000, t + REPORT_EVERY);
+        assert!(s.last_bw_bps > 9_375_000);
+        assert!(s.pressure_until.is_none());
+    }
+
+    #[test]
+    fn issue41_wireless_random_loss_keeps_repair_budget_and_backlog_response() {
+        let start = Instant::now();
+        let mut s = active_state(start, 12_500_000);
+        s.max_bps = 10_000_000;
+        let t = start + STARTUP_GRACE;
+        for (i, missing) in [0, 3, 5, 2, 4].into_iter().enumerate() {
+            let now = t + REPORT_EVERY * i as u32;
+            let n = i as u64;
+            s.ledger.observe(DeliverySample {
+                at: now, sent_shard_bytes: n * 100_000, offered_frames: n * 6, repaired_on_time: n,
+                report: Report {
+                    rx_bytes: n * 96_000, valid_frames: n * 6,
+                    shards_expected: 100, shards_received: 100 - missing, ..Default::default()
+                },
+            });
+            s.on_native_bw(6_000_000, false, 8_000_000, now);
+            assert_eq!(s.effective_bps(now), 10_000_000);
+        }
+        let now = t + REPORT_EVERY * 5;
+        assert!(matches!(s.ledger.signal(now), PathSignal::Repair { missing: 4, expected: 100 }));
+        s.tick_queue.record(now, 100_000);
+        s.on_native_bw(6_000_000, false, 8_000_000, now);
+        assert_eq!(s.last_bw_bps, 9_375_000);
+        s.tick_queue = QueueSamples::default();
+        s.on_native_bw(6_000_000, false, 8_000_000, now + REPORT_EVERY);
+        assert_eq!(s.last_bw_bps, 7_031_250);
     }
 
     #[test]
@@ -1641,19 +1725,19 @@ mod tests {
             s.tick_queue = QueueSamples::default();
             s.tick_queue.record(t - REPORT_EVERY / 2, 10_000);
             s.tick_queue.record(t, 25_000);
-            s.on_native_bw(1_700_000, 25_000, 1_200_000, t);
+            s.on_native_bw(1_700_000, false, 1_200_000, t);
         }
         assert_eq!(s.effective_bps(start), 10_000_000);
         let t = start + STARTUP_GRACE + REPORT_EVERY * 7;
         s.tick_queue = QueueSamples::default();
         s.tick_queue.record(t - REPORT_EVERY / 2, 10_000);
         s.tick_queue.record(t, 25_000);
-        s.on_native_bw(1_700_000, 25_000, 2_000_000, t);
+        s.on_native_bw(1_700_000, false, 2_000_000, t);
         let after = s.last_bw_bps;
         assert!(after >= 12_500_000 * 3 / 4);
         s.tick_queue = QueueSamples::default();
         for i in 1..=5 {
-            s.on_native_bw(1_700_000, 0, 1_200_000, t + REPORT_EVERY * i);
+            s.on_native_bw(1_700_000, false, 1_200_000, t + REPORT_EVERY * i);
             assert!(s.last_bw_bps >= after, "an empty queue must end soft pressure");
         }
     }
@@ -1673,7 +1757,7 @@ mod tests {
                 s.tick_queue.record(now - REPORT_EVERY / 2, 36_000);
             }
             s.tick_queue.record(now, 36_000);
-            s.on_native_bw(5_000_000, 36_000, 5_000_000, now);
+            s.on_native_bw(5_000_000, false, 5_000_000, now);
             if i == 0 {
                 assert_eq!(s.last_bw_bps, 12_500_000, "one burst is not a standing queue");
             }
@@ -1820,7 +1904,7 @@ mod tests {
             s.tick_queue.record(t, 36_000);
             s.tick_queue.record(t + Duration::from_millis(10), low);
             s.tick_queue.record(t + Duration::from_millis(age), 36_000);
-            s.on_native_bw(5_000_000, 36_000, tx, t + REPORT_EVERY);
+            s.on_native_bw(5_000_000, false, tx, t + REPORT_EVERY);
             assert_eq!(s.last_bw_bps, 12_500_000);
             assert!(s.pressure_until.is_none());
         }
@@ -1833,29 +1917,32 @@ mod tests {
         // Static desktop sending 20 fps tiny P-frames (~200 kbps) with empty queue must not crush rate.
         let t1 = t0 + Duration::from_millis(50);
         s.last_tx_at = Some(t1);
-        s.on_native_bw(100_000, 0, 200_000, t1 + Duration::from_millis(50));
+        s.on_native_bw(100_000, false, 200_000, t1 + Duration::from_millis(50));
         assert!(s.last_bw_bps >= 20_000_000);
         assert!(s.ledger.frame_grant(t1, s.grant_window(t1, Duration::from_millis(33), 0), 0, 0, MIN_PAYLOAD_BYTES).is_some());
 
         // Under active backlog (>= 40 ms / 32 KB) after startup grace, BBR drop damps -25%/tick and PRESSURE_HOLD sustains downward tracking.
         let t2 = t0 + STARTUP_GRACE + Duration::from_millis(100);
         let before_drop = s.last_bw_bps;
-        s.on_native_bw(4_000_000, 128_000, 200_000, t2);
+        s.tick_queue.record(t2, 128_000);
+        s.on_native_bw(4_000_000, false, 200_000, t2);
         assert_eq!(s.last_bw_bps, before_drop * 3 / 4);
         let after_first = s.last_bw_bps;
-        s.on_native_bw(3_000_000, 0, 200_000, t2 + Duration::from_millis(200));
+        s.tick_queue = QueueSamples::default();
+        s.on_native_bw(3_000_000, false, 200_000, t2 + Duration::from_millis(200));
         assert_eq!(s.last_bw_bps, after_first * 3 / 4);
 
         // Once PRESSURE_HOLD expires with empty queue, app-limited BBR decay is ignored and ceiling relaxes upward.
         let t3 = t2 + PRESSURE_HOLD + Duration::from_millis(50);
         let before_relax = s.last_bw_bps;
-        s.on_native_bw(100_000, 0, 200_000, t3);
+        s.on_native_bw(100_000, false, 200_000, t3);
         assert!(s.last_bw_bps > before_relax);
 
         // Under sustained real backlog and severe bottleneck, damped drop converges to floor + cadence widening avoids 0 fps deadlock.
         let mut t4 = t3 + Duration::from_millis(100);
         for _ in 0..20 {
-            s.on_native_bw(5_000, 64_000, 2_000_000, t4);
+            s.tick_queue.record(t4, 64_000);
+            s.on_native_bw(5_000, false, 2_000_000, t4);
             t4 += Duration::from_millis(100);
         }
         s.last_tx_at = Some(t4);
@@ -1868,7 +1955,8 @@ mod tests {
 
         // PathSignal::Undersupplied also allows downward BBR latching even with queued_peak == 0 and low tx_bps.
         let t5 = t4 + Duration::from_secs(2);
-        s.on_native_bw(10_000_000, 0, 200_000, t5);
+        s.tick_queue = QueueSamples::default();
+        s.on_native_bw(10_000_000, false, 200_000, t5);
         assert_eq!(s.last_bw_bps, 10_000_000);
         s.ledger.observe(DeliverySample {
             at: t5, sent_shard_bytes: 0, offered_frames: 0, repaired_on_time: 0,
@@ -1884,7 +1972,7 @@ mod tests {
             report: Report { path_epoch: 0, rx_bytes: 45_000, valid_frames: 3, shards_expected: 10, shards_received: 5, ..Default::default() },
         });
         assert!(matches!(s.ledger.signal(t6), PathSignal::Undersupplied { .. }));
-        s.on_native_bw(1_500_000, 0, 200_000, t6);
+        s.on_native_bw(1_500_000, false, 200_000, t6);
         assert_eq!(s.last_bw_bps, 7_500_000);
     }
 
@@ -2020,9 +2108,11 @@ mod tests {
         let t0 = Instant::now();
         let mut s = active_state(t0, 20_000_000);
         // Startup grace: tiny initial BBRv3 handshake cwnd estimate during first second must not crush first IDR bitrate.
-        s.on_native_bw(300_000, 16_000, 12_000_000, t0 + Duration::from_millis(200));
+        s.tick_queue.record(t0, 16_000);
+        s.on_native_bw(300_000, false, 12_000_000, t0 + Duration::from_millis(200));
         assert!(s.last_bw_bps >= 10_000_000, "startup BBRv3 estimate crushed bitrate to {}", s.last_bw_bps);
 
+        s.tick_queue = QueueSamples::default();
         // Steady-state 0-loss active scene (tx_bps at 65% of last_bw_bps, queued_peak == 0):
         // app-limited BBRv3 estimate below last_bw_bps must NOT ratchet bitrate down.
         let t1 = t0 + Duration::from_secs(3);
@@ -2032,7 +2122,7 @@ mod tests {
             let now = t1 + Duration::from_millis(step * 100);
             let tx_bps = s.last_bw_bps * 65 / 100;
             let app_limited_bbr = s.last_bw_bps * 55 / 100;
-            s.on_native_bw(app_limited_bbr, 0, tx_bps, now);
+            s.on_native_bw(app_limited_bbr, false, tx_bps, now);
         }
         assert!(s.last_bw_bps >= 10_000_000, "0-loss app-limited BBR ratcheted bitrate down to {}", s.last_bw_bps);
         assert!(s.last_bw_bps > 10_000_000, "0-loss active scene failed to probe upward past app-limited ceiling");

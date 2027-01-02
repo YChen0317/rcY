@@ -719,6 +719,28 @@ fn full_initial_window() {
 }
 
 #[test]
+fn path_min_rtt_excludes_the_initial_estimate() {
+    let _guard = subscribe();
+    let initial = Duration::from_millis(150);
+    for latency in [Duration::from_millis(1), initial / 2] {
+        let mut pair = Pair::default();
+        pair.routes.set_latency(latency);
+        let mut transport = TransportConfig::default();
+        transport.initial_rtt(initial);
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let ch = pair.begin_connect(config);
+        let before = pair.client_conn_mut(ch).path_stats(PathId::ZERO).unwrap();
+        assert_eq!(before.rtt, initial);
+        assert_eq!(before.min_rtt, None);
+
+        pair.drive();
+        let after = pair.client_conn_mut(ch).path_stats(PathId::ZERO).unwrap();
+        assert_eq!(after.min_rtt, Some(latency * 2));
+    }
+}
+
+#[test]
 fn high_latency_handshake() {
     let _guard = subscribe();
     let mut pair = Pair::default();

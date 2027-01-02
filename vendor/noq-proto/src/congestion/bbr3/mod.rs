@@ -1893,6 +1893,10 @@ impl Bbr3 {
 // TODO(@divma): We need to expand the Controller trait to receive the SpaceKind. The current
 // implementation simply uses SpaceKind::Data, which is wrong for PathId::Zero
 impl Controller for Bbr3 {
+    fn probe_rtt_needs_drain(&self) -> bool {
+        self.state == BbrState::ProbeRtt && self.probe_rtt_done_stamp.is_none()
+    }
+
     fn on_congestion_event(
         &mut self,
         now: Instant,

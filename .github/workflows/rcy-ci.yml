@@ -56,11 +56,12 @@ jobs:
           cargo test --locked --manifest-path vendor/noq-proto/Cargo.toml --lib -- \
             tests::multipath:: connection::pacing::tests:: \
             first_app_limited_ack_replaces_startup_pacing_placeholder keepalives_preserve_bandwidth_on_resume \
-            lost_ack_frequency_is_retransmitted
+            lost_ack_frequency_is_retransmitted path_min_rtt_excludes_the_initial_estimate ack_delay_adjusted_sample_precedes_smoothing
       - run: python3 tools/plugins.py check
       - run: cargo test --locked -p rcy-kvm-plugin -p rcy-ssh-plugin -p rcy-files-plugin
       - run: cargo test --locked -p rc-proto --test crate_dag
-      - run: cargo test --locked -p rc-net --lib -- fast_acks quic_multipath_hot_migrates
+      - run: |
+          cargo test --locked -p rc-net --lib -- cc::tests:: fast_acks quic_multipath_hot_migrates
       - run: cargo test --locked -p rc-viewer --test queued_repair
       - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
       - run: cargo check --locked -p remote-control --no-default-features
